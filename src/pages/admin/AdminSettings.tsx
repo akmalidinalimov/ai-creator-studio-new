@@ -101,6 +101,7 @@ export default function AdminSettings() {
           <EnrollmentMessageCard userId={user?.id} />
           <BonusCoursesCard userId={user?.id} />
           <CourseChannelsCard />
+          <CourseWelcomeCard />
           <AIAssistantCard userId={user?.id} />
           <ContentProtectionCard userId={user?.id} />
         </div>
@@ -834,6 +835,96 @@ function CourseChannelsCard() {
             </div>
           );
         })}
+      </div>
+    </Card>
+  );
+}
+
+// ── 👋 Botdagi xush kelibsiz matni (courses.bot_welcome, 20261129) ──
+// Sent once by the bot when a channel/group member presses /start and gets an account in this course. Plain text:
+// {ism} = the student's name, {modul} = the open modules ("1-modul" / "1–3-modullar"), **qalin** = bold. Empty = the
+// built-in welcome with the course's title.
+type CourseWelcomeRow = { id: string; title: string; published: boolean; text: string };
+type CourseWelcomeDbRow = { id: string; title: string | null; published: boolean | null; bot_welcome: string | null };
+type CoursesWelcomeUntyped = {
+  select: (cols: string) => {
+    order: (col: string, o: { ascending: boolean }) => PromiseLike<{ data: CourseWelcomeDbRow[] | null; error: { message: string } | null }>;
+  };
+  update: (patch: { bot_welcome: string | null }) => { eq: (col: string, v: string) => unknown };
+};
+const coursesWelcomeUntyped = () => supabase.from("courses") as unknown as CoursesWelcomeUntyped;
+const WELCOME_MAX = 3500;
+
+function CourseWelcomeCard() {
+  const [courses, setCourses] = useState<CourseWelcomeRow[]>([]);
+  const [saved, setSaved] = useState<Record<string, string>>({});
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    coursesWelcomeUntyped()
+      .select("id, title, published, bot_welcome")
+      .order("created_at", { ascending: true })
+      .then(({ data, error }) => {
+        if (error) { setLoadFailed(true); toast.error(`Xush kelibsiz matnlarini o'qib bo'lmadi: ${error.message}`); return; }
+        const list: CourseWelcomeRow[] = (data || []).filter((c) => c.published === true).map((c) => ({
+          id: String(c.id), title: String(c.title ?? ""), published: c.published === true, text: String(c.bot_welcome ?? ""),
+        }));
+        setCourses(list);
+        setSaved(Object.fromEntries(list.map((c) => [c.id, c.text])));
+      });
+  }, []);
+
+  const changed = courses.filter((c) => c.text.trim() !== (saved[c.id] ?? "").trim());
+  const dirty = !loadFailed && changed.length > 0;
+
+  const save = async (): Promise<boolean> => {
+    if (loadFailed) return false;
+    for (const c of changed) {
+      if (c.text.trim().length > WELCOME_MAX) { toast.error(`${c.title}: matn ${WELCOME_MAX} belgidan oshmasin`); return false; }
+    }
+    let allOk = true;
+    const nextSaved = { ...saved };
+    for (const c of changed) {
+      const v = c.text.trim();
+      const r = await mutate(() => coursesWelcomeUntyped().update({ bot_welcome: v || null }).eq("id", c.id));
+      if (!r.ok) {
+        allOk = false;
+        if (r.reason !== "impersonation_readonly") toast.error(`${c.title}: ${r.message ?? "Saqlanmadi"}`);
+        continue;
+      }
+      nextSaved[c.id] = v;
+    }
+    setSaved(nextSaved);
+    return allOk;
+  };
+  useRegisterSaver("course_welcome", "👋 Xush kelibsiz matni", dirty, save);
+
+  return (
+    <Card className="p-6 shadow-soft space-y-5">
+      <div>
+        <h2 className="text-lg font-semibold flex items-center gap-2">
+          👋 Botdagi xush kelibsiz matni
+          {dirty && <span className="text-[10px] font-normal text-amber-600 dark:text-amber-400">● o'zgartirildi</span>}
+        </h2>
+        <p className="text-sm text-muted-foreground mt-1">
+          Kanal yoki guruh a'zosi botga /start bosib akkaunt olganda bir marta yuboriladi. <b>{"{ism}"}</b> — talabaning
+          ismi, <b>{"{modul}"}</b> — hozir ochiq modullar, <b>**qalin**</b> — qalin yozuv. Bo'sh qolsa — standart matn kurs
+          nomi bilan yuboriladi.
+        </p>
+      </div>
+      <div className="space-y-4">
+        {courses.map((c) => (
+          <div key={c.id} className="space-y-1.5">
+            <Label>{c.title}</Label>
+            <Textarea
+              rows={8}
+              value={c.text}
+              onChange={(e) => setCourses((prev) => prev.map((x) => (x.id === c.id ? { ...x, text: e.target.value } : x)))}
+              placeholder="Bo'sh — standart xush kelibsiz matni"
+            />
+            <p className="text-[11px] text-muted-foreground">{c.text.trim().length} / {WELCOME_MAX}</p>
+          </div>
+        ))}
       </div>
     </Card>
   );

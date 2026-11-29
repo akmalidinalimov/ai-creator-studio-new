@@ -49,6 +49,7 @@ import { captureTqAnswer, handleTqCallback, sendTqSummary, TQ_ANSWER_STATE } fro
 import { handleQaCallback, parseQaCallback } from "./question-assist-bot.ts";
 import { langChooserKeyboard, parseProfAction, profileRows, profileWebCells, showProfileView } from "./profile-tabs.ts";
 import { sendStudentWelcome } from "./student-welcome.ts";
+import { renderCourseWelcome } from "./course-welcome.ts";
 import {
   bonusLocked, bonusRows, type BonusItem, kanalEntries, kanalMissing, kanalRows, LINKS_COPY, parseBonusCourses,
 } from "./links-menu.ts";
@@ -232,8 +233,10 @@ const T = {
     // 2026-10-08 (owner) only lessons + homework ADD to the rating (platform_settings.rating_mode, migration
     // 20261008084500; points earned before stay): the extra tasks, Instagram, questions/answers, chat and group
     // media pay nothing, so they are not mentioned here.
-    nmWelcomeChallenge: (name: string, open: number) =>
-      `🎉 <b>${name}</b>, <b>AI CREATORS CHALLENGE 6.0</b>ga xush kelibsiz!\n\n` +
+    // `course` = the course title, HTML-escaped by the caller (was hard-coded "AI CREATORS CHALLENGE 6.0" until
+    // 2026-11-29, so every 7.0 and CLAUDE STUDIO newcomer was welcomed to 6.0).
+    nmWelcomeChallenge: (name: string, open: number, course: string) =>
+      `🎉 <b>${name}</b>, <b>${course}</b>ga xush kelibsiz!\n\n` +
       `Hisobingiz ochildi. Quyida 4 ta muhim narsa — bir daqiqada o'qib chiqing.\n\n` +
       `<b>1) Darslar 📚</b>\n` +
       `Hozir ${open === 1 ? "<b>1-modul</b>" : `<b>1–${open}-modullar</b>`} ochiq — «📚 Davom etish» tugmasini bosing. Keyingi modullar har hafta navbati bilan ochiladi.\n\n` +
@@ -564,8 +567,8 @@ Bu uning yangi varianti bo'lsa — «🔄 Ha, qayta topshirish» ni bosing (eski
     nmNotMember: "Этот бот только для студентов AI Creators.",
     nmWaitForSales: "Вы в группе ✅\n\nАккаунт пока не открыт. Как только администратор добавит вас в список, бот включится автоматически и уроки откроются.\n\nПожалуйста, подождите — ничего делать не нужно.",
     nmWelcome: (name: string) => `👋 <b>${name}</b>, добро пожаловать! Ваш аккаунт создан (пробный) — задания принимаются, баллы и статистика ведутся. Уроки откроются после полной оплаты. Пользуйтесь меню ниже 👇`,
-    nmWelcomeChallenge: (name: string, open: number) =>
-      `🎉 <b>${name}</b>, добро пожаловать в <b>AI CREATORS CHALLENGE 6.0</b>!\n\n` +
+    nmWelcomeChallenge: (name: string, open: number, course: string) =>
+      `🎉 <b>${name}</b>, добро пожаловать в <b>${course}</b>!\n\n` +
       `Аккаунт открыт. Ниже 4 главные вещи — прочитайте за минуту.\n\n` +
       `<b>1) Уроки 📚</b>\n` +
       `Сейчас открыт ${open === 1 ? "<b>1-й модуль</b>" : `<b>1–${open}-й модули</b>`} — нажмите «📚 Продолжить». Следующие модули открываются каждую неделю по очереди.\n\n` +
@@ -883,8 +886,8 @@ Bu uning yangi varianti bo'lsa — «🔄 Ha, qayta topshirish» ni bosing (eski
     nmNotMember: "This bot is for AI Creators students only.",
     nmWaitForSales: "You're in the group ✅\n\nYour account isn't open yet. Once an administrator adds you to the list, the bot starts automatically and your lessons open.\n\nPlease wait — there is nothing you need to do.",
     nmWelcome: (name: string) => `👋 <b>${name}</b>, welcome! Your account has been created (trial) — homework is accepted, points and stats are tracked. Lessons unlock after full payment. Use the menu below 👇`,
-    nmWelcomeChallenge: (name: string, open: number) =>
-      `🎉 <b>${name}</b>, welcome to <b>AI CREATORS CHALLENGE 6.0</b>!\n\n` +
+    nmWelcomeChallenge: (name: string, open: number, course: string) =>
+      `🎉 <b>${name}</b>, welcome to <b>${course}</b>!\n\n` +
       `Your account is open. Four things to know — one minute to read.\n\n` +
       `<b>1) Lessons 📚</b>\n` +
       `${open === 1 ? "<b>Module 1</b> is" : `<b>Modules 1–${open}</b> are`} open now — tap «📚 Continue». The next modules open one per week.\n\n` +
@@ -2416,9 +2419,20 @@ async function sendUnregisteredReply(
           // student their account "was created (trial)" (review finding). A LADDER account (its
           // modules are open by tier) gets the onboarding starter kit instead, because nmWelcome's
           // "lessons unlock after full payment" is simply untrue for them.
-          const text = reg.created
-            ? (reg.moduleLimit ? t.nmWelcomeChallenge(csvEscapeHtml(name), reg.moduleLimit) : t.nmWelcome(csvEscapeHtml(name)))
-            : t.kbHint;
+          // A ladder account gets ITS course's welcome: the admin's text (courses.bot_welcome, course-welcome.ts) when
+          // set, else the built-in one with the course's own title.
+          let text: string = t.kbHint;
+          if (reg.created && reg.moduleLimit) {
+            let course: { title?: string | null; bot_welcome?: string | null } | null = null;
+            try {
+              const { data } = await admin.from("courses").select("title, bot_welcome").eq("id", membership.group.course_id).maybeSingle();
+              course = data ?? null;
+            } catch (_e) { /* the built-in text below */ }
+            text = renderCourseWelcome(course?.bot_welcome, name, reg.moduleLimit)
+              ?? t.nmWelcomeChallenge(csvEscapeHtml(name), reg.moduleLimit, csvEscapeHtml(course?.title || "AI CREATORS"));
+          } else if (reg.created) {
+            text = t.nmWelcome(csvEscapeHtml(name));
+          }
           await sendWithKeyboard(chatId, text, locale, false, "student");
           return;
         }
