@@ -853,7 +853,7 @@ type CoursesWelcomeUntyped = {
   update: (patch: { bot_welcome: string | null }) => { eq: (col: string, v: string) => unknown };
 };
 const coursesWelcomeUntyped = () => supabase.from("courses") as unknown as CoursesWelcomeUntyped;
-const WELCOME_MAX = 3500;
+const WELCOME_MAX = 3000; // = course-welcome.ts MAX (room for HTML escaping under Telegram's 4096)
 
 function CourseWelcomeCard() {
   const [courses, setCourses] = useState<CourseWelcomeRow[]>([]);
