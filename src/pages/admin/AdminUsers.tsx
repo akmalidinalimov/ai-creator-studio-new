@@ -39,6 +39,8 @@ interface UserRow {
   last_sign_in_at: string | null;
   is_admin: boolean;
   role_name?: RoleName;
+  /** Holds BOTH student and teacher (20261201193808): a student in one course, a teacher in another. */
+  is_dual?: boolean;
   group_id?: string | null;
   /** multi-course: the student's SECONDARY groups (student_course_groups, non-main rows) — main stays group_id */
   secondary_group_ids?: string[];
@@ -274,6 +276,7 @@ export default function AdminUsers() {
         const list = rolesMap[u.id] || [];
         const top = list.sort((a, b) => (rank[a] || 99) - (rank[b] || 99))[0] as RoleName | undefined;
         u.role_name = (top || "student") as RoleName;
+        u.is_dual = list.includes("teacher") && list.includes("student") && !list.includes("admin") && !list.includes("superadmin");
         // created_by attribution follows the primary (top) role — that's the row admin_change_role /
         // admin-create-students stamped. Null = legacy/unknown or a system/sheet-sync import.
         u.created_by = top ? (createdByMap[u.id]?.[top] ?? null) : null;
@@ -889,6 +892,31 @@ export default function AdminUsers() {
     reload();
   };
 
+  // Dual role (20261201193808, owner 2026-12-01): student <-> teacher ADDS the new role and keeps the old one.
+  const isDualAdd = (user: UserRow, newRole: RoleName) => {
+    const cur = user.role_name || "student";
+    return !user.is_dual && cur !== newRole && (cur === "student" || cur === "teacher") && (newRole === "student" || newRole === "teacher");
+  };
+  const DUAL_ADD_NOTE =
+    "Avvalgi roli ham qoladi: u ham o'quvchi, ham ustoz bo'ladi va bot hamda ilovada rejimni almashtira oladi. " +
+    "O'quvchi sifatida guruhi bo'lmasa, «Guruhga ko'chirish» bilan guruhga qo'shing. Bitta rolni olib tashlash: «Boshqarish» oynasida.";
+  const removeOneRole = async (user: UserRow, role: "student" | "teacher") => {
+    const who = [user.name, user.last_name].filter(Boolean).join(" ") || user.email;
+    const text = role === "student"
+      ? `${who} o'quvchilikdan olinsinmi?
+
+Ustoz bo'lib qoladi. O'quvchi guruhidan (va ikkinchi kurslaridan) chiqariladi; baholari va XP tarixi saqlanadi.`
+      : `${who} ustozlikdan olinsinmi?
+
+O'quvchi bo'lib qoladi. U ustoz bo'lgan guruhlardan olib tashlanadi (guruh ustozsiz qolishi mumkin).`;
+    if (!window.confirm(text)) return;
+    const { error } = await (supabase.rpc as any)("admin_remove_role", { _target: user.id, _role: role });
+    if (error) { toast.error(error.message); return; }
+    toast.success(role === "student" ? "O'quvchilikdan olindi" : "Ustozlikdan olindi");
+    setManageUser(null);
+    reload();
+  };
+
   const changeUserRole = async (user: UserRow, newRole: RoleName) => {
     try {
       const { data, error } = await supabase.functions.invoke("admin-change-role", {
@@ -1382,7 +1410,9 @@ export default function AdminUsers() {
                     </td>
                     <td className="p-3">
                       <div className="flex flex-col items-start gap-1">
-                        {roleBadge(u.role_name)}
+                        {u.is_dual ? (
+                          <span className="flex flex-wrap gap-1">{roleBadge("teacher")}{roleBadge("student")}</span>
+                        ) : roleBadge(u.role_name)}
                         {u.account_type === "provisional" && (
                           <span className="text-[10px] rounded bg-amber-500/15 text-amber-600 px-1.5 py-0.5 font-medium whitespace-nowrap">🔒 Trial</span>
                         )}
@@ -1938,6 +1968,16 @@ export default function AdminUsers() {
                     </SelectContent>
                   </Select>
                 </div>
+                {manageUser.is_dual && (
+                  <div className="space-y-2 rounded-md border border-border p-3">
+                    <div className="text-sm font-medium">Ikki rol: Ustoz + O'quvchi</div>
+                    <p className="text-xs text-muted-foreground">Bot va ilovada «O'quvchi rejimi / Ustoz rejimi» tugmasi bilan almashtiradi.</p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" variant="outline" onClick={() => removeOneRole(manageUser, "teacher")}>Ustozlikdan olish</Button>
+                      <Button size="sm" variant="outline" onClick={() => removeOneRole(manageUser, "student")}>O'quvchilikdan olish</Button>
+                    </div>
+                  </div>
+                )}
                 {manageUser.role_name === "teacher" && (() => {
                   const current = editTeacherGroupIds ?? new Set((groupsByTeacher.get(manageUser.id) || []).map((g) => g.id));
                   const dirty = editTeacherGroupIds !== null;
@@ -2086,6 +2126,9 @@ export default function AdminUsers() {
                 old: bulkRole.user.role_name || "student",
                 new: bulkRole.newRole,
               })}
+              {bulkRole && isDualAdd(bulkRole.user, bulkRole.newRole) && (
+                <span className="mt-2 block">{DUAL_ADD_NOTE}</span>
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

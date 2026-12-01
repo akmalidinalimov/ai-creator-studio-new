@@ -462,13 +462,16 @@ Deno.serve(async (req) => {
         const isExistingTeacher = roleSet.has("teacher");
         const incomingRole = s.role || "student";
 
-        if (incomingRole === "student" && isExistingTeacher) {
+        // 2026-12-01 (owner): one person may be a student in one course and a teacher in another. A signed-in admin's own
+        // add (not a CSV list, not a system caller) ADDS the second role and keeps the first (migration 20261201193808).
+        const dualOk = !isSystem && !isCsvImport;
+        if (incomingRole === "student" && isExistingTeacher && !dualOk) {
           const err = "Bu foydalanuvchi tizimda o'qituvchi sifatida ro'yxatdan o'tgan. Talaba qilib qo'shib bo'lmaydi.";
           results.push({ email, status: "role_conflict", error: err, userId: existingId, row_index, identifier_used });
           auditLog(row_index, identifier_used, "role_conflict_teacher_to_student");
           continue;
         }
-        if (incomingRole === "teacher" && (roleSet.has("student") || (existingGroupId && !roleSet.has("teacher") && !roleSet.has("admin")))) {
+        if (!dualOk && incomingRole === "teacher" && (roleSet.has("student") || (existingGroupId && !roleSet.has("teacher") && !roleSet.has("admin")))) {
           const err = "Bu foydalanuvchi tizimda talaba sifatida mavjud. O'qituvchi qilib qo'shib bo'lmaydi.";
           results.push({ email, status: "role_conflict", error: err, userId: existingId, row_index, identifier_used });
           auditLog(row_index, identifier_used, "role_conflict_student_to_teacher");
@@ -571,6 +574,19 @@ Deno.serve(async (req) => {
           }
         }
         if (moveOverride) await logMoveOverride(existingId, moveOverride);
+        if (incomingRole === "student" && isExistingTeacher) {
+          // dual role: a teacher placed into a student group also holds the student role (the bot and the app switch modes)
+          const { error: sErr } = await admin.from("user_roles").upsert({ user_id: existingId, role: "student", ...(actorId ? { created_by: actorId } : {}) } as any, { onConflict: "user_id,role" });
+          if (sErr) {
+            results.push({ email, status: "error", error: `Talaba roli qo'shilmadi: ${sErr.message}`, userId: existingId, row_index, identifier_used });
+            auditLog(row_index, identifier_used, "dual_role_student_failed", sErr.message);
+            continue;
+          }
+          await logAdminAction(admin, actorId, "dual_role_added", { target_user_id: existingId, details: { added: "student", group_id: resolvedGroupId, request_id: requestId } });
+        }
+        if (incomingRole === "teacher" && roleSet.has("student")) {
+          await logAdminAction(admin, actorId, "dual_role_added", { target_user_id: existingId, details: { added: "teacher", group_id: resolvedGroupId, request_id: requestId } });
+        }
         if (incomingRole === "teacher") {
           const { error: rErr } = await admin.from("user_roles").upsert({ user_id: existingId, role: "teacher", ...(actorId ? { created_by: actorId } : {}) } as any, { onConflict: "user_id,role" });
           if (rErr) {
