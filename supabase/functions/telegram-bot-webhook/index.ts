@@ -34,8 +34,13 @@ import {
 import { loadGroupRanking, loadWeeklyStar } from "../_shared/group-rank.ts";
 import { boardLines, cardRankBit, statsRankLines } from "./rank-views.ts";
 // UX quick wins #2/#7/#8/#9/#13/#14 (2026-09-30): each lives in its own module; index.ts only calls them.
-import { flagSig, liveFresh, syncMenuLive } from "./menu-button.ts";
+import { botCall, flagSig, liveFresh, resetChatCommands, syncMenuLive } from "./menu-button.ts";
 import { runMenuSweepTick, scheduleMenuSweepTick } from "./menu-sweep.ts";
+// 🎓/👨‍🏫 student mode / teacher mode for a teacher-and-student user (owner request 2026-12-01)
+import {
+  dualChatMode, forgetDualUser, isDual, isDualChat, isSelfGrade, loadDualState, MODE_COPY, modeButtonToCommand, modeForCommand,
+  personaFor, rememberDualChat, selfGradeText, withModeSwitchRow, writeBotMode, type BotMode,
+} from "./role-mode.ts";
 import { handleNotToday } from "./reminder-snooze.ts";
 import { typedIntent, looksLikeProblem, isEscapeWord } from "./typed-intents.ts";
 import { clip, deepWellFormed } from "../_shared/text-safe.ts";
@@ -1559,7 +1564,7 @@ async function buildTeacherProfileCard(
   const others = groups.filter((g) => g.group_id !== sel.group_id);
   const keyboard = await teacherCardKeyboard(admin, {
     chatId: view.chatId, locale, groupId: sel.group_id,
-    canPick: !view.readOnly && (await getPersona(admin, teacherId)) === "teacher",
+    canPick: !view.readOnly && (await getRolePersona(admin, teacherId)) === "teacher",
     switchRows: others.map((g) => [{ text: `👥 ${g.group_name}`, callback_data: `tprof:g:${g.group_id}` }]),
   });
   if (others.length) lines.push("", p.tSwitchHint);
@@ -1841,10 +1846,24 @@ function keyboardFor(locale: Locale, persona: Persona) {
   return getMainKeyboard(locale);
 }
 
+// A teacher-and-student user's private chat (role-mode.ts) gets one more row: 🎓 O'quvchi rejimi under the teacher
+// keyboard, 👨‍🏫 Ustoz rejimi under the student one. Everyone else's keyboard is byte-identical to before.
+function withModeRow<K extends { keyboard: any[][] }>(chatId: number, kb: K, persona: Persona, locale: Locale): K {
+  return persona !== "admin" && isDualChat(chatId) ? withModeSwitchRow(kb, persona, locale) : kb;
+}
+
+// The persistent reply keyboard for a chat. In a teacher-and-student user's chat it is ALWAYS their current mode's
+// keyboard (+ the switch row), whichever persona the caller passed — e.g. a teacher flow they reach through an inline
+// button in student mode (a grading /cancel) must not hand them teacher buttons that student routing then ignores.
+function replyKeyboardFor(chatId: number, locale: Locale, persona: Persona) {
+  const mode = persona === "admin" ? null : dualChatMode(chatId);
+  return mode ? withModeSwitchRow(keyboardFor(locale, mode), mode, locale) : keyboardFor(locale, persona);
+}
+
 // Send a message that always carries the persistent reply keyboard.
 async function sendWithKeyboard(chatId: number, text: string, locale: Locale, isAdmin = false, persona?: Persona) {
   const p: Persona = persona || (isAdmin ? "admin" : "student");
-  return sendMessage(chatId, text, keyboardFor(locale, p));
+  return sendMessage(chatId, text, replyKeyboardFor(chatId, locale, p));
 }
 
 // Send a Telegram document (e.g., CSV) via multipart upload.
@@ -1931,20 +1950,85 @@ async function isAdminUser(admin: any, userId: string): Promise<boolean> {
   return !!data;
 }
 
-async function isTeacherUser(admin: any, userId: string): Promise<boolean> {
-  const { data } = await admin
-    .from("user_roles")
-    .select("role")
-    .eq("user_id", userId)
-    .eq("role", "teacher")
-    .maybeSingle();
-  return !!data;
+/** Every role of a user (user_roles). A read error = no roles = student, as the old per-role reads did. */
+async function getUserRoles(admin: any, userId: string): Promise<string[]> {
+  const { data } = await admin.from("user_roles").select("role").eq("user_id", userId);
+  return ((data || []) as any[]).map((r) => String(r.role));
 }
 
+/**
+ * The persona the bot SHOWS (keyboard, command routing, ☰ menu, "/" list): admin > teacher > student, except a
+ * teacher-and-student user (role-mode.ts) who chose student mode (profiles.bot_mode = 'student'). THE one place the
+ * mode is applied — every UI path (handleCommand, the private-message path, the ☰ sync, setlang) calls this; the
+ * sweep (menu-sweep.ts) uses the same personaFor(). Also remembers a dual user's private chat for withModeRow.
+ */
 async function getPersona(admin: any, userId: string): Promise<Persona> {
-  if (await isAdminUser(admin, userId)) return "admin";
-  if (await isTeacherUser(admin, userId)) return "teacher";
-  return "student";
+  const roles = await getUserRoles(admin, userId);
+  if (!isDual(roles)) {
+    forgetDualUser(userId);
+    return personaFor(roles, null);
+  }
+  const st = await loadDualState(admin, userId);
+  const persona = personaFor(roles, st.mode);
+  rememberDualChat(userId, st.chatId, persona === "student" ? "student" : "teacher");
+  return persona;
+}
+
+/**
+ * The persona by ROLE only (admin > teacher > student), whatever the mode. For permission gates: an inline teacher
+ * button already in a dual user's chat (🎯 Baholash on a submission DM, a curator question, a grading session they
+ * opened) keeps working in student mode — the mode is a UI choice and must never turn a sent button dead.
+ */
+async function getRolePersona(admin: any, userId: string): Promise<Persona> {
+  return personaFor(await getUserRoles(admin, userId), null);
+}
+
+/**
+ * A grader opened / retagged / scored their OWN submission (a teacher-and-student user, role-mode.ts): refuse, and
+ * leave one DB-visible row per submission a day ('self_grade_refused') — refusals are expected to be rare.
+ */
+async function refuseSelfGrade(admin: any, chatId: number, graderId: string, submissionId: string, locale: Locale, stage: string) {
+  await logHealthOnce(admin, "self_grade_refused", `${submissionId}:${stage}`, { stage, submission_id: submissionId }, {
+    source: "telegram-bot-webhook", actorUserId: graderId, targetUserId: graderId,
+    targetResourceType: "homework_submission", targetResourceId: submissionId,
+  });
+  await sendMessage(chatId, selfGradeText(locale));
+}
+
+/**
+ * /oquvchi · /ustoz · the 🎓 / 👨‍🏫 keyboard buttons (role-mode.ts). Dual users only; a stale button on anyone else's
+ * keyboard just gets their own keyboard back. The write is verified (0 rows = not switched) and a failure is
+ * DB-visible ('bot_mode_switch_failed'). On success: the other mode's keyboard + a short confirmation, then the ☰
+ * menu button and the "/" list for the new persona (student mode drops the per-chat teacher list).
+ */
+async function handleModeSwitch(admin: any, chatId: number, profileId: string, locale: Locale, target: BotMode) {
+  const copy = MODE_COPY[locale] ?? MODE_COPY.uz;
+  const roles = await getUserRoles(admin, profileId);
+  if (!isDual(roles)) {
+    forgetDualUser(profileId);
+    const own = personaFor(roles, null);
+    await sendWithKeyboard(chatId, copy.notDual, locale, own === "admin", own);
+    return;
+  }
+  const w = await writeBotMode(admin, profileId, target);
+  if (!w.ok) {
+    await logHealth(admin, "bot_mode_switch_failed", { to: target, reason: w.reason }, {
+      source: "telegram-bot-webhook", actorUserId: profileId, targetUserId: profileId,
+    });
+    const now = await getPersona(admin, profileId);
+    await sendWithKeyboard(chatId, copy.failed, locale, false, now);
+    return;
+  }
+  // A half-typed group broadcast must not survive into student mode (its next text would go to the whole group).
+  if (target === "student") {
+    try { await admin.from("bot_sessions").delete().eq("user_id", profileId).eq("state", "teacher_broadcast"); } catch (_e) { /* best-effort */ }
+  }
+  rememberDualChat(profileId, chatId, target);
+  await sendWithKeyboard(chatId, copy.done[target], locale, false, target);
+  try {
+    await syncMenuLive(admin, chatId, menuSyncOpts(target, locale));
+    if (target === "student") await resetChatCommands(admin, botCall, chatId, "live");
+  } catch (_e) { /* best-effort: recorded inside menu-button.ts; the sweep re-applies it */ }
 }
 
 // Claude Code is owner-gated: an admin AND on the explicit allowlist of telegram_ids in
@@ -1970,6 +2054,9 @@ async function sendKeyboardHint(_chatId: number, _locale: Locale, _isAdmin = fal
 // current locale (a student might tap a button rendered in their old locale).
 function buttonTextToCommand(text: string): string | null {
   const trimmed = text.trim();
+  // 🎓 O'quvchi rejimi / 👨‍🏫 Ustoz rejimi (role-mode.ts) → /oquvchi · /ustoz, in any language
+  const modeCmd = modeButtonToCommand(trimmed);
+  if (modeCmd) return modeCmd;
   for (const loc of ["uz", "ru", "en"] as Locale[]) {
     const t = T[loc] as any;
     if (trimmed === t.kbDavom) return "/davom";
@@ -4871,6 +4958,11 @@ async function startGradingFlow(admin: any, chatId: number, graderTgId: number, 
     await sendMessage(chatId, t.gradeNotFound);
     return;
   }
+  // Never your own homework (a teacher-and-student user, role-mode.ts) — admins included.
+  if (isSelfGrade(graderId, sub.user_id)) {
+    await refuseSelfGrade(admin, chatId, graderId, submissionId, locale, "open");
+    return;
+  }
   // C2: a teacher may only grade work of their own groups. The grading LIST
   // functions scope by loadGradingScope, but this open-by-id path (reached from
   // forgeable / stale callback buttons) did not — so a teacher could grade
@@ -4972,7 +5064,9 @@ async function startGradingFlow(admin: any, chatId: number, graderTgId: number, 
 }
 
 // Handle text replies for an in-progress grading conversation. Returns true if consumed.
-async function handleGradingSession(admin: any, msg: any, profileId: string, locale: Locale, isAdmin: boolean): Promise<boolean> {
+async function handleGradingSession(
+  admin: any, msg: any, profileId: string, locale: Locale, isAdmin: boolean, noStateVoice = true,
+): Promise<boolean> {
   const t = T[locale] as any;
   const tgId = msg.from.id as number;
   const { data: state } = await admin
@@ -4983,7 +5077,8 @@ async function handleGradingSession(admin: any, msg: any, profileId: string, loc
   if (!state) {
     // A voice note with no pending Mini App request used to fall through to the generic keyboard hint, and the
     // teacher could believe feedback was saved that never was (audit FB-4). Say it was NOT saved, and count it.
-    if (msg.voice || msg.audio) {
+    // (Not for a teacher-and-student user in student mode — noStateVoice=false: they get the student reply.)
+    if (noStateVoice && (msg.voice || msg.audio)) {
       await onBridgeVoice(voiceBridgeDeps(admin, msg.chat.id, tgId, profileId, locale, isAdmin), msg, locale);
       return true;
     }
@@ -5114,6 +5209,12 @@ async function handleGradingSession(admin: any, msg: any, profileId: string, loc
     // Same binding as the score: a comment or voice note replying to an older message is not for this student.
     if (text !== "/skip" && replyPointsElsewhere(replyMidOf(msg), ctx.anchor_mid)) {
       await refuseGradingInput(admin, msg.chat.id, profileId, locale, ctx, "grade_comment", "reply_to_older_message");
+      return true;
+    }
+    // Never your own homework (role-mode.ts) — re-checked at commit time too, whatever opened the session.
+    if (sub && isSelfGrade(profileId, sub.user_id)) {
+      await admin.from("bot_conversation_state").delete().eq("telegram_id", tgId);
+      await refuseSelfGrade(admin, msg.chat.id, profileId, submissionId, locale, "commit");
       return true;
     }
     // C2: re-check scope at commit time (teachers only) — the submission's group (multi-course PR 3b: its task
@@ -5338,6 +5439,11 @@ async function commitBridgeVoice(
     .select("user_id, assignment_id").eq("id", submissionId).maybeSingle();
   if (!sub) {
     await sendMessage(chatId, t.gradeNotFound);
+    return;
+  }
+  // Never a feedback note on your own homework (role-mode.ts).
+  if (isSelfGrade(profileId, sub.user_id)) {
+    await refuseSelfGrade(admin, chatId, profileId, submissionId, locale, "voice_commit");
     return;
   }
   // Re-check scope at COMMIT time (teachers only) — same guard the grade_comment path applies, so a
@@ -5717,6 +5823,18 @@ async function handleCommand(admin: any, msg: any, cmdRaw: string) {
         impAsName = sess.data.as_name || "user";
       }
     }
+  }
+
+  // 🎓 / 👨‍🏫 mode switch (role-mode.ts) — before any persona routing, so it works from either keyboard. A write:
+  // refused read-only under admin impersonation, like every other write there.
+  const switchTo = modeForCommand(cmd);
+  if (switchTo) {
+    if (effectivePersona) {
+      await sendWithKeyboard(chatId, (MODE_COPY[locale] ?? MODE_COPY.uz).readOnly, locale, false, effectivePersona);
+      return;
+    }
+    await handleModeSwitch(admin, chatId, profile.id, locale, switchTo);
+    return;
   }
 
   if (effectivePersona && effectiveProfileId) {
@@ -7743,6 +7861,17 @@ async function handleGroupTopicMessage(admin: any, msg: any) {
         }
       }
       if (grp && !ownTopic) {
+        // A teacher-and-student user (role-mode.ts) posting in the homework topic of a group they TEACH is the
+        // teacher there: no "wrong topic" redirect in front of their students, no skip row — silence, as for any
+        // teacher's post. (Their own group's topic never reaches here: captured above as a student, whatever the mode.)
+        const owners = (topicGroupIds ?? []).filter((gid) => gid !== grp.id);
+        if (owners.length && await isStaffUser(admin, profile.id)) {
+          const taught = await teacherGroups(admin, profile.id);
+          if (taught.some((g) => owners.includes(g.id))) {
+            console.log("hw:group:teacher-post-in-taught-topic", JSON.stringify({ profile_id: profile.id, chatId, threadId, messageId }));
+            return;
+          }
+        }
         await handleForeignTopicPost(admin, profile, grp, { chatId, threadId, messageId, fromId }, topicGroupIds);
         return;
       }
@@ -8074,7 +8203,7 @@ async function notifyTeachersOfSubmission(
     const teacherIds = Array.from(new Set([
       ...(g?.teacher_id ? [g.teacher_id] : []),
       ...((gt || []) as any[]).map((r: any) => r.teacher_id),
-    ]));
+    ])).filter((id) => !isSelfGrade(id, studentProfile.id)); // never ask a teacher-and-student user to grade their own
     if (teacherIds.length === 0) {
       try {
         await admin.from("admin_actions").insert({
@@ -8256,7 +8385,9 @@ async function handleCallback(admin: any, cq: any) {
   // Resolve effective actor (honor admin impersonation via bot_sessions)
   const _clicker = await findProfileByTelegramId(admin, tgId);
   let _effId: string | null = _clicker?.id ?? null;
-  let _effPersona: any = _clicker ? await getPersona(admin, _clicker.id) : null;
+  // By ROLE (getRolePersona): every branch below uses it as a permission gate for an inline button already in the
+  // chat, which must keep working for a teacher-and-student user in student mode (role-mode.ts). Admin = same either way.
+  let _effPersona: any = _clicker ? await getRolePersona(admin, _clicker.id) : null;
   let _isImp = false;
   if (_clicker && _effPersona === "admin") {
     const { data: _imp } = await admin.from("bot_sessions").select("state, data").eq("user_id", _clicker.id).maybeSingle();
@@ -8483,7 +8614,7 @@ async function handleCallback(admin: any, cq: any) {
     if (!qaCb) { await answerCallback(cq.id); return; }
     let viewer: { id: string; isAdmin: boolean } | null = null;
     if (qaCb.kind !== "not_helped" && _clicker && !_isImp) {
-      const p = await getPersona(admin, _clicker.id);
+      const p = await getRolePersona(admin, _clicker.id);
       if (p === "teacher" || p === "admin") viewer = { id: _clicker.id, isAdmin: p === "admin" };
     }
     let answered = false;
@@ -8501,7 +8632,7 @@ async function handleCallback(admin: any, cq: any) {
     const tqCb = parseTqCallback(data);
     if (!tqCb || !_clicker) { await answerCallback(cq.id); return; }
     if (_isImp) { await answerCallback(cq.id, "👁 Faqat o'qish — /admin"); return; }
-    const p = await getPersona(admin, _clicker.id);
+    const p = await getRolePersona(admin, _clicker.id);
     if (p !== "teacher" && p !== "admin") { await answerCallback(cq.id, "⛔"); return; }
     await answerCallback(cq.id);
     const inPlace = tqCb.kind === "summary" || tqCb.kind === "list";
@@ -8757,7 +8888,7 @@ async function handleCallback(admin: any, cq: any) {
     const studentProfileId = parts[2];
     const profile = await findProfileByTelegramId(admin, tgId);
     if (!profile) { await answerCallback(cq.id); return; }
-    const persona = await getPersona(admin, profile.id);
+    const persona = await getRolePersona(admin, profile.id);
     if (persona !== "admin" && persona !== "teacher") { await answerCallback(cq.id); return; }
     const { data: sub } = await admin
       .from("homework_submissions")
@@ -8779,7 +8910,7 @@ async function handleCallback(admin: any, cq: any) {
     const submissionId = data.slice("grade:open:".length);
     const profile = await findProfileByTelegramId(admin, tgId);
     if (!profile) { await answerCallback(cq.id); return; }
-    const persona = await getPersona(admin, profile.id);
+    const persona = await getRolePersona(admin, profile.id);
     if (persona !== "admin" && persona !== "teacher") { await answerCallback(cq.id); return; }
     const locale: Locale = normLocale(profile.preferred_locale);
     await answerCallback(cq.id);
@@ -8804,7 +8935,7 @@ async function handleCallback(admin: any, cq: any) {
   if (data.startsWith("hwmv:") && chatId) {
     if (_isImp) { await answerCallback(cq.id, "👁 Faqat o'qish — /admin"); return; }
     if (!_clicker) { await answerCallback(cq.id); return; }
-    const persona = await getPersona(admin, _clicker.id);
+    const persona = await getRolePersona(admin, _clicker.id);
     if (persona !== "admin" && persona !== "teacher") { await answerCallback(cq.id); return; }
     const locale: Locale = normLocale(_clicker.preferred_locale);
     const t = T[locale] as any;
@@ -8813,6 +8944,11 @@ async function handleCallback(admin: any, cq: any) {
     const { data: sub } = await admin.from("homework_submissions")
       .select("id, user_id, assignment_id, score, score_is_stale").eq("id", subId).maybeSingle();
     if (!sub) { await answerCallback(cq.id, t.gradeNotFound); return; }
+    if (isSelfGrade(_clicker.id, sub.user_id)) {
+      await answerCallback(cq.id);
+      await refuseSelfGrade(admin, chatId, _clicker.id, subId, locale, "retag");
+      return;
+    }
     // C2 scope: a teacher may only re-tag work of their own groups (admins pass). multi-course PR 3b: the
     // SUBMISSION's group (a retag stays inside the task's course, so the group does not change with it).
     if (persona !== "admin") {
@@ -8937,8 +9073,14 @@ async function handleCallback(admin: any, cq: any) {
     const isOwner = Number(pending.from_tg_id) === tgId;
     let allowed = isOwner;
     if (!allowed && _clicker) {
-      const p2 = await getPersona(admin, _clicker.id);
+      const roles2 = await getUserRoles(admin, _clicker.id);
+      const p2 = personaFor(roles2, null); // by role, whatever the mode (role-mode.ts)
       allowed = p2 === "admin" || p2 === "teacher";
+      // A teacher-and-student user may operate someone else's picker only in a group they TEACH — never in the group
+      // they study in, where the poster is a classmate. (Plain teachers: unchanged.)
+      if (allowed && isDual(roles2)) {
+        allowed = (await teacherGroups(admin, _clicker.id)).some((g) => g.id === pending.group_id);
+      }
     }
     if (!allowed) { await answerCallback(cq.id, t.pkNotYours); return; }
     // Keep an actively-used picker from being swept mid-tap.
@@ -9661,6 +9803,10 @@ Deno.serve(async (req) => {
 
       const persona: Persona = profileForLocale ? await getPersona(admin, profileForLocale.id) : "student";
       const adminFlag = persona === "admin";
+      // By ROLE (getRolePersona), for flows a teacher explicitly started — a grading session, a curator answer: a
+      // teacher-and-student user in student mode (role-mode.ts) is still a teacher there. getPersona just recorded
+      // a dual user's chat, so this costs no query; for everyone else it equals `persona`.
+      const rolePersona: Persona = persona === "student" && isPrivateChat && isDualChat(msg.chat.id) ? "teacher" : persona;
 
       // ☰ menu button for a RESOLVED member (non-members returned upstream), private chat only: 📝 Ustoz
       // (teacher/admin, teacher_miniapp) or 🚀 Ilovani ochish (student, student_miniapp); the default menu when
@@ -9669,10 +9815,21 @@ Deno.serve(async (req) => {
         try { await syncMenuLive(admin, msg.chat.id, menuSyncOpts(persona, locale)); } catch (_e) { /* best-effort */ }
       }
 
+      // 🎓 / 👨‍🏫 mode switch (role-mode.ts): the button or a typed /oquvchi · /ustoz goes straight to handleCommand,
+      // BEFORE any half-finished flow (a grading comment, a broadcast text, a curator answer) can swallow the label.
+      if (isPrivateChat && profileForLocale && text) {
+        const first = text.trim().split(/\s+/)[0] || "";
+        const swCmd = modeButtonToCommand(text) ?? (modeForCommand(first) ? first : null);
+        if (swCmd) {
+          await handleCommand(admin, msg, swCmd);
+          return new Response("ok", { status: 200, headers: corsHeaders });
+        }
+      }
+
       // ❓ a teacher's / admin's answer after «✍️ Javob yozish» on a curator question (teacher-questions-bot.ts)
-      if (isPrivateChat && profileForLocale && (persona === "teacher" || persona === "admin")) {
+      if (isPrivateChat && profileForLocale && (rolePersona === "teacher" || rolePersona === "admin")) {
         try {
-          const consumedTq = await captureTqAnswer(admin, msg, { id: profileForLocale.id, isAdmin: persona === "admin" },
+          const consumedTq = await captureTqAnswer(admin, msg, { id: profileForLocale.id, isAdmin: rolePersona === "admin" },
             supportDeps(admin));
           if (consumedTq) return new Response("ok", { status: 200, headers: corsHeaders });
         } catch (e) {
@@ -9771,7 +9928,7 @@ Deno.serve(async (req) => {
           // teacher-ux.ts: the Profil line is now true (the card has TOP / Faolsizlar / Sozlamalar buttons), plus
           // where the ☰ "📝 Ustoz" app is. The reply keyboard is unchanged.
           const greet = teacherStartGreeting(locale, nm, pend, __teacherMiniAppEnabled?.on === true);
-          await sendMessage(msg.chat.id, greet, getTeacherKeyboard(locale, pend));
+          await sendMessage(msg.chat.id, greet, withModeRow(msg.chat.id, getTeacherKeyboard(locale, pend), "teacher", locale));
         } else if (isPrivateChat && persona === "student" && profileForLocale) {
           await studentWelcome(admin, msg.chat.id, profileForLocale, locale);
         } else {
@@ -9779,11 +9936,11 @@ Deno.serve(async (req) => {
         }
       } else if (text.startsWith("/")) {
         // Grading session intercepts /skip and /cancel for the in-progress flow
-        if ((persona === "teacher" || persona === "admin") && profileForLocale) {
+        if ((rolePersona === "teacher" || rolePersona === "admin") && profileForLocale) {
           const cmd0 = text.split(/\s+/)[0].toLowerCase();
           const passCmd = (cmd0 === "/asteacher" || cmd0 === "/aststudent") ? text.trim() : cmd0;
           if (cmd0 === "/skip" || cmd0 === "/cancel") {
-            const consumed = await handleGradingSession(admin, msg, profileForLocale.id, locale, persona === "admin");
+            const consumed = await handleGradingSession(admin, msg, profileForLocale.id, locale, rolePersona === "admin");
             if (consumed) { /* done */ }
             else { await handleCommand(admin, msg, passCmd); }
           } else {
@@ -9797,8 +9954,10 @@ Deno.serve(async (req) => {
       } else {
         // Grading conversation captures plain text replies first
         let consumed = false;
-        if ((persona === "teacher" || persona === "admin") && profileForLocale) {
-          consumed = await handleGradingSession(admin, msg, profileForLocale.id, locale, persona === "admin");
+        if ((rolePersona === "teacher" || rolePersona === "admin") && profileForLocale) {
+          // student mode: a session the teacher opened is still theirs, but a stray voice note with NO session gets
+          // the student reply, not the teacher's "voice not saved" (noStateVoice=false)
+          consumed = await handleGradingSession(admin, msg, profileForLocale.id, locale, rolePersona === "admin", persona !== "student");
         }
         if (!consumed && persona === "teacher" && profileForLocale) {
           consumed = await handleTeacherSession(admin, msg, profileForLocale.id, locale);
