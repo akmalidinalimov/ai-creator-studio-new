@@ -19,7 +19,7 @@ Deno.test("a refused move has NO userId, so staff-intake/sheet-sync never set th
     current_group: "2-GURUH VIP 5.0", current_course: "AI CREATORS 5.0",
     target_course: "AI CREATORS CHALLENGE 6.0", old_course_waiting: 2,
   });
-  assertStringIncludes(row.error, "faqat yangi o'quvchilar uchun");
+  assertStringIncludes(row.error, "faqat admin bittalab ko'chira oladi");
 });
 
 Deno.test("the bot's auto-register reads a refusal as engine_refused (no userId -> no profile link attempt)", () => {

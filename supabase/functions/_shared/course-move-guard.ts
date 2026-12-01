@@ -15,6 +15,12 @@
 // An explicit ADMIN override is allowed only when the old course has 0 waiting homework (score is null or
 // score_is_stale: the same "waiting" the grading queue and the bot use), and every refusal and override
 // is written to admin_actions.
+//
+// 2026-12-01 (owner: "As an admin, I should be able to easily move students from one course to another"):
+// multi-course PR 1-4 (#328-#334) route every homework by the TASK's course, and a move between courses now
+// KEEPS the old course as a second course (scg_mirror_main_group, migration 20261201050203). So waiting homework
+// no longer blocks a move (it stays with the old course's teacher) and a verified admin may always move a
+// student. A move without an admin (the sales /intake form, the bot, sheet-sync) is still refused.
 
 // A service-role Supabase client (typed loosely, like the rest of the codebase).
 // deno-lint-ignore no-explicit-any
@@ -101,9 +107,9 @@ export function isCrossCourse(f: CourseMoveFacts): boolean {
   return !!f.fromCourseId && !!f.toCourseId && f.fromCourseId !== f.toCourseId;
 }
 
-/** An admin could override this refusal: a move between courses with nothing waiting in the old one. */
+/** An admin could override this refusal: any move between courses (the old course stays as a second course). */
 export function overridePossible(f: CourseMoveFacts): boolean {
-  return isCrossCourse(f) && f.oldCourseWaiting === 0;
+  return isCrossCourse(f);
 }
 
 /**
@@ -118,8 +124,8 @@ export function decideCourseMove(f: CourseMoveFacts, ask: OverrideAsk): CourseMo
   if (!isCrossCourse(f)) return { kind: "same_course" };
   if (!ask.requested) return { kind: "refused", reason: "cross_course" };
   if (!ask.adminId) return { kind: "refused", reason: "override_not_admin" };
-  if (f.oldCourseWaiting === null) return { kind: "refused", reason: "check_failed" };
-  if (f.oldCourseWaiting > 0) return { kind: "refused", reason: "old_course_waiting" };
+  // Waiting homework of the old course no longer blocks: that course stays as a second course and its work stays
+  // with its own teacher (20261201050203). "old_course_waiting" stays a known reason for older answers.
   return { kind: "override", adminId: ask.adminId };
 }
 
@@ -230,10 +236,7 @@ export function refusalMessage(f: CourseMoveFacts, reason: RefuseReason): string
   const grp = q(f.fromGroupName, "boshqa");
   switch (reason) {
     case "cross_course":
-      return [
-        `Bu talaba "${grp}" guruhida (${from}). Uni boshqa kursga o'tkazib bo'lmaydi: ${to} faqat yangi o'quvchilar uchun.`,
-        waitingSentence(f.oldCourseWaiting),
-      ].filter(Boolean).join(" ");
+      return `Bu talaba "${grp}" guruhida (${from}). Uni ${to} kursiga faqat admin bittalab ko'chira oladi (guruh sahifasi → «Talaba qo'shish» yoki Talabalar → «Guruhga ko'chirish»).`;
     case "old_course_waiting":
       return `Kursni o'zgartirib bo'lmaydi: eski kursda (${from}) ${f.oldCourseWaiting ?? 0} ta vazifa hali baholanmagan. Avval ustoz ularni baholashi kerak.`;
     case "override_not_admin":

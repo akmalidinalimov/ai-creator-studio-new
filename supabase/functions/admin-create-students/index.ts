@@ -172,7 +172,11 @@ Deno.serve(async (req) => {
     // PR-3a: an explicit admin override of the cross-course move guard (_shared/course-move-guard.ts). A JWT
     // caller is already a verified admin (checked above). A SYSTEM caller (staff-intake) must name the admin it
     // verified from that admin's own session, and the id is re-checked here: the body never makes anyone admin.
-    const allowCrossCourse: boolean = body.allow_cross_course_move === true;
+    // 2026-12-01: a signed-in admin's own add/move (not a CSV list) may always move a student to another course: the
+    // old course stays as a second course (scg_mirror_main_group, 20261201050203). The owner hit the old refusal when
+    // the group page's pre-check missed the student and never asked for the override. A CSV list still refuses
+    // (nobody confirms each row); a system caller (sheet-sync, the bot, /intake) still needs an explicit override.
+    const allowCrossCourse: boolean = body.allow_cross_course_move === true || (!isSystem && !isCsvImport);
     let overrideAdminId: string | null = null;
     if (allowCrossCourse) {
       if (isSystem) {
