@@ -53,6 +53,15 @@ export default function ModuleHomework() {
   const [submitting, setSubmitting] = useState(false);
   // Telegram's native ← must not leave the page in the middle of an upload (the on-screen back is disabled too)
   useTelegramBackOverride(submitting, () => {});
+  // Back to THIS module's course on Darslar (never "whichever course was last active" — owner 2026-12-01).
+  const [moduleCourseId, setModuleCourseId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!moduleId) return;
+    let cancelled = false;
+    supabase.from("modules").select("course_id").eq("id", moduleId).maybeSingle()
+      .then(({ data }) => { if (!cancelled) setModuleCourseId(((data as any)?.course_id as string) ?? null); });
+    return () => { cancelled = true; };
+  }, [moduleId]);
 
   useEffect(() => {
     if (!user || !moduleId) return;
@@ -101,7 +110,7 @@ export default function ModuleHomework() {
   const backButton = (
     <button
       type="button"
-      onClick={() => navigate("/lessons")}
+      onClick={() => navigate(moduleCourseId ? `/lessons?course=${moduleCourseId}` : "/lessons")}
       disabled={submitting}
       className="-ml-2 inline-flex min-h-[44px] items-center gap-1 px-2 text-[12.5px] font-bold text-muted-foreground disabled:pointer-events-none disabled:opacity-50"
     >

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { onlyActive, preferActive, resolveActiveCourse, studentCoursesFromRows, type StudentCourseRow } from "./activeCourse";
+import { chooseCourse, onlyActive, preferActive, resolveActiveCourse, studentCoursesFromRows, type StudentCourseRow } from "./activeCourse";
 
 const rows: StudentCourseRow[] = [
   { course_id: "cs", is_main: false, courses: { id: "cs", title: "CLAUDE STUDIO" } },
@@ -39,5 +39,30 @@ describe("filters", () => {
   it("onlyActive is strict", () => {
     expect(onlyActive(items, "zz", (i) => i.c)).toEqual([]);
     expect(onlyActive(items, null, (i) => i.c)).toEqual(items);
+  });
+});
+
+describe("chooseCourse (Darslar / Kursim — owner 2026-12-01: it showed AI CREATORS 5.0)", () => {
+  const rows = [
+    { id: "c5", published: false, active: 9 }, // old course, most recently active (an admin/teacher can read it)
+    { id: "c7", published: true, active: 1 },
+    { id: "cs", published: true, active: 5 },
+  ];
+  const mostActive = (pool: typeof rows) => pool.slice().sort((a, b) => b.active - a.active)[0];
+  it("the linked course wins, even an unpublished one the user is enrolled in", () => {
+    expect(chooseCourse(rows, { requested: "C7" }, mostActive)?.id).toBe("c7");
+    expect(chooseCourse(rows, { requested: "c5" }, mostActive)?.id).toBe("c5");
+  });
+  it("then the switcher's pick, then the main course", () => {
+    expect(chooseCourse(rows, { active: "cs", main: "c7" }, mostActive)?.id).toBe("cs");
+    expect(chooseCourse(rows, { main: "c7" }, mostActive)?.id).toBe("c7");
+  });
+  it("an old (unpublished) course is never the default, even when it was the most active", () => {
+    expect(chooseCourse(rows, {}, mostActive)?.id).toBe("cs");
+    expect(chooseCourse(rows, { main: "c5" }, mostActive)?.id).toBe("cs");
+    expect(chooseCourse([rows[0]], {}, mostActive)).toBeNull();
+  });
+  it("a link to a course the user is not enrolled in falls back to the normal rule", () => {
+    expect(chooseCourse(rows, { requested: "c8", main: "c7" }, mostActive)?.id).toBe("c7");
   });
 });
