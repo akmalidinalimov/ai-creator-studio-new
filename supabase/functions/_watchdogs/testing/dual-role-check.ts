@@ -1,7 +1,7 @@
-// PGlite end-to-end check of 20261201193808_dual_role_student_teacher.sql against the LIVE function bodies of
+// PGlite end-to-end check of 20261201194622_dual_role_student_teacher.sql against the LIVE function bodies of
 // 2026-12-01 (md5-asserted below). Not a *.test.ts on purpose (CI's `deno test supabase/functions/` must not fetch PGlite).
 //   deno run -A --node-modules-dir=none supabase/functions/_watchdogs/testing/dual-role-check.ts \
-//     supabase/migrations/20261201193808_dual_role_student_teacher.sql
+//     supabase/migrations/20261201194622_dual_role_student_teacher.sql
 // Why: nothing in CI executes migration SQL (20261201051245 passed review + CI and failed on apply).
 import { PGlite } from "npm:@electric-sql/pglite@0.5.8";
 
@@ -30,6 +30,7 @@ const pins: Record<string, string> = {
   admin_change_role: "bc8caa9c2a36240fca94fa3273d7f86e",
   has_module_access: "7ce8343427db946c84e239b90ea4b936",
   is_teacher_of_homework: "8d62232f211d0b9e38bc8d1f4c4dbcfb",
+  teacher_pending_submissions: "412bca4446c386d5a2553a43c8ce941c",
 };
 for (const [fn, md5] of Object.entries(pins)) {
   const r = await one("select md5(prosrc) m from pg_proc where proname = $1", [fn]);
@@ -65,7 +66,7 @@ await db.exec(mig).catch((e) => { throw new Error("migration failed: " + e.messa
 ok(true, "migration applied (self-test passed)");
 await db.exec(mig);
 ok(true, "replay applied");
-ok(Number((await one("select count(*) n from pg_proc where prosrc like '%/* dual role */%'")).n) === 4, "4 bodies carry the marker");
+ok(Number((await one("select count(*) n from pg_proc where prosrc like '%/* dual role */%'")).n) === 5, "5 bodies carry the marker");
 ok(Number((await one("select count(*) n from information_schema.columns where table_name='profiles' and column_name='bot_mode'")).n) === 1, "profiles.bot_mode exists");
 
 // 1 + 3: admin makes the student DUAL a teacher -> both roles
@@ -93,6 +94,19 @@ await db.query("update groups set teacher_id = $1 where id = $2", [DUAL, GS]);
 await as(DUAL);
 ok(!(await one("select public.is_teacher_of_homework($1,$2,$3) a", [DUAL, HWA, DUAL])).a, "a teacher is not the teacher of their own homework");
 ok(!!(await one("select public.is_teacher_of_homework($1,$2,$3) a", [STU, HWA, DUAL])).a, "…but is for another student of their group");
+
+// 6b + 6c: the grading queue never lists your own homework; a self-grade is refused by the trigger (any path)
+await db.exec(`insert into homework_submissions (id, user_id, assignment_id, score) values
+  ('00000000-0000-0000-0000-00000000aa01', '${DUAL}', '${HWA}', null),
+  ('00000000-0000-0000-0000-00000000aa02', '${STU}', '${HWA}', null);`);
+await as(DUAL);
+const q = (await db.query("select user_id from public.teacher_pending_submissions()")).rows.map((x: any) => x.user_id);
+ok(q.includes(STU) && !q.includes(DUAL), `grading queue: another student yes, own homework no (${q.length} rows)`);
+let selfRefused = false;
+await db.query("update homework_submissions set score = 10, scored_by = $1 where user_id = $1", [DUAL]).catch((e) => { selfRefused = /self_grade_refused/.test(e.message); });
+ok(selfRefused, "self-grade refused by the trigger (also for a service-role write)");
+await db.query("update homework_submissions set score = 9, scored_by = $1 where user_id = $2", [DUAL, STU]);
+ok(Number((await one("select score from homework_submissions where user_id = $1", [STU])).score) === 9, "grading another student still works");
 
 // 4: admin_remove_role
 await as(ADMIN);

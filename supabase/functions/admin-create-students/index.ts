@@ -584,7 +584,13 @@ Deno.serve(async (req) => {
           }
           await logAdminAction(admin, actorId, "dual_role_added", { target_user_id: existingId, details: { added: "student", group_id: resolvedGroupId, request_id: requestId } });
         }
-        if (incomingRole === "teacher" && roleSet.has("student")) {
+        if (incomingRole === "teacher" && !roleSet.has("student") && existingGroupId && !roleSet.has("teacher") && !roleSet.has("admin")) {
+          // an implicit student (a group but no 'student' row) made a teacher: make the student role explicit, so they
+          // are seen as BOTH (has_role(student) — the mode switch, has_module_access, admin_remove_role)
+          const { error: sErr } = await admin.from("user_roles").upsert({ user_id: existingId, role: "student", ...(actorId ? { created_by: actorId } : {}) } as any, { onConflict: "user_id,role" });
+          if (sErr) auditLog(row_index, identifier_used, "dual_role_student_explicit_failed", sErr.message);
+        }
+        if (incomingRole === "teacher" && (roleSet.has("student") || existingGroupId)) {
           await logAdminAction(admin, actorId, "dual_role_added", { target_user_id: existingId, details: { added: "teacher", group_id: resolvedGroupId, request_id: requestId } });
         }
         if (incomingRole === "teacher") {
