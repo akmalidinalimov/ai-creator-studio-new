@@ -9,7 +9,8 @@ import { useTelegramViewport } from "./useTelegramViewport";
 import { useTelegramBackButton } from "./useTelegramBackButton";
 import TgNotLinked from "@/pages/TgNotLinked";
 import { readTrack, startParamFromInitData, startParamToPath, stripTrack, type MiniAppSrc } from "@/lib/miniappLinks";
-import { fastPathRedirect, resolveLanding } from "./landing";
+import { fastPathRedirect, resolveLanding, studentModeLanding } from "./landing";
+import { readAppMode } from "@/lib/appMode";
 import { reportClientError } from "@/lib/beacon";
 
 /**
@@ -171,7 +172,7 @@ export function TelegramGate({ children }: { children: ReactNode }) {
           return;
         }
 
-        await supabase.auth.setSession({
+        const { data: setData } = await supabase.auth.setSession({
           access_token: session.access_token,
           refresh_token: session.refresh_token,
         });
@@ -181,8 +182,10 @@ export function TelegramGate({ children }: { children: ReactNode }) {
         // Deep links survive the gate (a watch button to /lesson/…, /continue/…, /tg/teacher/grade); the root and
         // /dashboard (🚀 Ilovani ochish, ☰ menu) take the server's role-aware target_path; a direct-link
         // start_param at the root maps through the shared grammar. See landing.ts (pinned by landing.test.ts).
+        // A dual user (student who also teaches) whose device is in student mode lands in the student app.
         const serverTarget = (data as { target_path?: string }).target_path || "/dashboard";
-        const dest = resolveLanding({ pathname: location.pathname, search: location.search, startParam, serverTarget });
+        const preferStudent = studentModeLanding((data as { roles?: unknown }).roles, readAppMode(setData?.user?.id));
+        const dest = resolveLanding({ pathname: location.pathname, search: location.search, startParam, serverTarget, preferStudent });
         if (dest !== location.pathname + location.search) navigate(dest, { replace: true });
         setPhase("ready");
       } catch {
