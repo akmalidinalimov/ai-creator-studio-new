@@ -9,6 +9,8 @@
 //             with a telegram_id
 //   staff     user_roles admin / teacher, status active, not archived, with a telegram_id
 //   The persona is getPersona()'s: admin > teacher > student. A teacher gets 📝 Ustoz + the teacher "/" list.
+//   A teacher-and-student user in student mode (role-mode.ts) is a student here, and their per-chat teacher "/"
+//   list is dropped (deleteMyCommands) so the bot-wide student list shows.
 //
 // HOW — bounded, idempotent, rate-limited, re-runnable, DB-visible:
 //   * It rides the webhook's existing minute tick (action "sweep_pending", sent by notify-homework-submission
@@ -55,7 +57,8 @@
 // settings read error never counts as "off": the tick stops without touching anyone.
 import { logHealth, logHealthOnce } from "../_shared/edge.ts";
 import { applyGlobalCommands, COMMANDS_VERSION, type Locale, type TgCall } from "./bot-commands.ts";
-import { applyChatCommands, applyMenuButton, botCall, isStaff, menuButtonFor, menuKey, type MenuRole } from "./menu-button.ts";
+import { applyChatCommands, applyMenuButton, botCall, isStaff, menuButtonFor, menuKey, type MenuRole, resetChatCommands } from "./menu-button.ts";
+import { isDual, normBotMode, personaFor } from "./role-mode.ts";
 import type { SendOutcome } from "../_shared/telegram-send.ts";
 
 export const PROGRESS_KEY = "menu_button_sweep"; // app_settings
@@ -284,7 +287,11 @@ export function planTick(p: Progress | null, key: string, nowMs: number, restart
 }
 
 // ─────────────────────────── targets ───────────────────────────
-export type SweepTarget = { id: string; chatId: number; locale: Locale; role: MenuRole };
+/**
+ * `resetCommands`: a teacher-and-student user in student mode (role-mode.ts). Their role is "student", and the
+ * per-chat teacher "/" list a teacher-mode pass may have set is dropped (deleteMyCommands) so they see the students'.
+ */
+export type SweepTarget = { id: string; chatId: number; locale: Locale; role: MenuRole; resetCommands?: boolean };
 
 const normLocale = (v: unknown): Locale => {
   const l = String(v ?? "").toLowerCase().slice(0, 2);
@@ -310,15 +317,63 @@ async function readProfiles(admin: Db, filter: (q: Db) => Db): Promise<{ rows: R
   return { rows, error: "too many pages" };
 }
 
+export const DUAL_CHUNK = 100;
+
+/**
+ * Of these teachers, the teacher-and-student users in student mode (role-mode.ts). Never fails the sweep: a read
+ * error returns what was decided so far for complete chunks only — no partial guess — or nothing.
+ */
+async function readStudentModeDuals(admin: Db, teacherIds: string[], rolesOf: Map<string, string[]>): Promise<string[]> {
+  const out: string[] = [];
+  try {
+    const students = new Set<string>();
+    for (let i = 0; i < teacherIds.length; i += DUAL_CHUNK) {
+      const ids = teacherIds.slice(i, i + DUAL_CHUNK);
+      const { data, error } = await admin.from("user_roles").select("user_id, role").eq("role", "student").in("user_id", ids);
+      if (error) return [];
+      for (const r of (data ?? []) as { user_id: string }[]) students.add(r.user_id);
+    }
+    const dualIds = teacherIds.filter((u) => isDual([...(rolesOf.get(u) ?? []), ...(students.has(u) ? ["student"] : [])]));
+    for (let i = 0; i < dualIds.length; i += DUAL_CHUNK) {
+      const ids = dualIds.slice(i, i + DUAL_CHUNK);
+      const { data, error } = await admin.from("profiles").select("id, bot_mode").in("id", ids);
+      if (error) return out; // e.g. the bot_mode column not there yet: those users stay teachers, as before
+      for (const m of (data ?? []) as { id: string; bot_mode: unknown }[]) {
+        if (personaFor([...(rolesOf.get(m.id) ?? []), "student"], normBotMode(m.bot_mode)) === "student") out.push(m.id);
+      }
+    }
+    return out;
+  } catch (_e) {
+    return [];
+  }
+}
+
 /** The members to sweep, sorted by profile id (the cursor order). Never throws. */
 export async function loadSweepTargets(admin: Db): Promise<{ targets: SweepTarget[]; error: string | null }> {
   try {
-    const { data: roles, error: rErr } = await admin.from("user_roles").select("user_id, role").in("role", ["admin", "teacher"]);
+    // superadmin is read only so a superadmin is never taken for a teacher-and-student user (it maps to no role here).
+    const { data: roles, error: rErr } = await admin.from("user_roles").select("user_id, role").in("role", ["admin", "teacher", "superadmin"]);
     if (rErr) return { targets: [], error: `user_roles: ${rErr.message ?? rErr}` };
     const staffRole = new Map<string, MenuRole>();
+    const rolesOf = new Map<string, string[]>();
     for (const r of (roles ?? []) as { user_id: string; role: string }[]) {
+      rolesOf.set(r.user_id, [...(rolesOf.get(r.user_id) ?? []), r.role]);
       if (r.role === "admin") staffRole.set(r.user_id, "admin");
-      else if (!staffRole.has(r.user_id)) staffRole.set(r.user_id, "teacher");
+      else if (r.role === "teacher" && !staffRole.has(r.user_id)) staffRole.set(r.user_id, "teacher");
+    }
+
+    // Teacher-and-student users (role-mode.ts): the persona is index.ts getPersona's — student when bot_mode is
+    // 'student'. Only teachers are looked up. A bot_mode read error (the column not there yet) = teacher, as before.
+    const resetIds = new Set<string>();
+    const teacherIds = [...staffRole.entries()].filter(([, r]) => r === "teacher").map(([u]) => u);
+    // NON-FATAL by design: any read error here skips dual detection (everyone swept exactly as before) and the pass
+    // goes on. Ids are chunked so no request URL grows with the staff list.
+    if (teacherIds.length) {
+      const dual = await readStudentModeDuals(admin, teacherIds, rolesOf);
+      for (const u of dual) {
+        staffRole.delete(u); // shown as a student…
+        resetIds.add(u); // …but still swept (below) and their teacher "/" list dropped
+      }
     }
 
     const { data: courses, error: cErr } = await admin.from("courses").select("id").eq("published", true);
@@ -337,7 +392,10 @@ export async function loadSweepTargets(admin: Db): Promise<{ targets: SweepTarge
         const id = String(p.id);
         const chatId = Number(p.telegram_id);
         if (!(chatId > 0) || byId.has(id)) continue;
-        byId.set(id, { id, chatId, locale: normLocale(p.preferred_locale), role: staffRole.get(id) ?? "student" });
+        byId.set(id, {
+          id, chatId, locale: normLocale(p.preferred_locale), role: staffRole.get(id) ?? "student",
+          ...(resetIds.has(id) ? { resetCommands: true } : {}),
+        });
       }
     };
     if (groupIds.length) {
@@ -345,7 +403,7 @@ export async function loadSweepTargets(admin: Db): Promise<{ targets: SweepTarge
       if (st.error) return { targets: [], error: `students: ${st.error}` };
       add(st.rows);
     }
-    const staffIds = [...staffRole.keys()];
+    const staffIds = [...staffRole.keys(), ...resetIds];
     if (staffIds.length) {
       const sf = await readProfiles(admin, (q) => q.in("id", staffIds));
       if (sf.error) return { targets: [], error: `staff: ${sf.error}` };
@@ -565,6 +623,12 @@ export async function runMenuSweepTick(admin: Db, opts: TickOpts): Promise<Sweep
         }
         if (out === "ok" && isStaff(t.role)) {
           const c = await applyChatCommands(admin, counting, t.chatId, t.role, t.locale, "sweep");
+          await sleep(SPACING_MS);
+          if (c === "ok") totals.commands_ok++;
+          else totals.commands_failed++;
+          if (rateLimited) { cursor = t.id; processed++; totals.processed++; stop = "rate_limited"; break; }
+        } else if (out === "ok" && t.resetCommands) {
+          const c = await resetChatCommands(admin, counting, t.chatId, "sweep");
           await sleep(SPACING_MS);
           if (c === "ok") totals.commands_ok++;
           else totals.commands_failed++;

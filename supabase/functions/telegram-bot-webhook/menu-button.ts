@@ -35,7 +35,7 @@ import { sendTelegram, type SendOutcome } from "../_shared/telegram-send.ts";
 import { logHealthOnce } from "../_shared/edge.ts";
 import { BUTTON_FAULT_ACTIONS, type ButtonAudience, isTeacherAppPath } from "../_shared/miniapp-button.ts";
 import { isButtonRejection, isGlobalFailure } from "../_shared/telegram-classify.ts";
-import { chatCommandCall, COMMANDS_VERSION, type CommandRole, type Locale, type TgCall } from "./bot-commands.ts";
+import { chatCommandCall, chatCommandResetCall, COMMANDS_VERSION, type CommandRole, type Locale, type TgCall } from "./bot-commands.ts";
 
 export type { Locale, TgCall } from "./bot-commands.ts";
 
@@ -163,6 +163,24 @@ export async function applyChatCommands(
   const o = await call("setMyCommands", p);
   const outcome = classifyMenuOutcome(o, false);
   await recordMenuOutcome(admin, outcome, o, { where, method: "setMyCommands", role });
+  return outcome;
+}
+
+/**
+ * deleteMyCommands for one private chat (a teacher-and-student user now in student mode, role-mode.ts): the chat
+ * goes back to the bot-wide student list. Classified + recorded like setMyCommands; "ok" for a non-private id.
+ */
+export async function resetChatCommands(
+  admin: unknown,
+  call: TgCall,
+  chatId: number,
+  where: "live" | "sweep",
+): Promise<MenuOutcome> {
+  const p = chatCommandResetCall(chatId);
+  if (!p) return "ok";
+  const o = await call("deleteMyCommands", p);
+  const outcome = classifyMenuOutcome(o, false);
+  await recordMenuOutcome(admin, outcome, o, { where, method: "deleteMyCommands", role: "student" });
   return outcome;
 }
 

@@ -91,6 +91,16 @@ export function chatCommandCall(chatId: number, role: CommandRole, locale: Local
   return { commands: commandsFor(role, locale), scope: { type: "chat", chat_id: chatId } };
 }
 
+/**
+ * deleteMyCommands for ONE private chat: drops a per-chat list so the chat falls back to the bot-wide student list
+ * in its own language. Used when a teacher-and-student user switches to student mode (role-mode.ts): the teacher
+ * list set on their chat would otherwise stay. null for a non-private chat id.
+ */
+export function chatCommandResetCall(chatId: number): Record<string, unknown> | null {
+  if (!(Number(chatId) > 0)) return null;
+  return { scope: { type: "chat", chat_id: chatId } };
+}
+
 export type CommandTally = { ok: number; failed: number; errors: string[] };
 
 /** Apply the bot-wide lists. Never throws; returns what happened (the caller records it). */
