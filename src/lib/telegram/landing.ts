@@ -1,4 +1,5 @@
 import { startParamToPath, stripTrack } from "@/lib/miniappLinks";
+import { isDualRole, type AppMode } from "@/lib/roles";
 
 /**
  * Where the Mini App lands after the TelegramGate signed the user in. Pure — pinned by landing.test.ts.
@@ -8,7 +9,9 @@ import { startParamToPath, stripTrack } from "@/lib/miniappLinks";
  *      lost to Landing's own "/" → "/dashboard" redirect.)
  *   2. Any other deep link (a web_app button to /lesson/…, /continue/…, /tg/teacher/grade, …) → kept as is.
  *   3. The root or "/dashboard" (the 🚀 Ilovani ochish keyboard and the ☰ menu button) → the server's
- *      target_path — so a teacher still lands on /tg/teacher, exactly as before.
+ *      target_path — so a teacher still lands on /tg/teacher, exactly as before. Exception: a dual user
+ *      (student who also teaches) whose device is in student mode (`preferStudent`, see studentModeLanding)
+ *      gets the student app (/dashboard) instead of the teacher default.
  *
  * The src/ref tracking params are always stripped from the result: they are reported once (the open signal)
  * and must not survive into history, where a reload would count the same open again.
@@ -18,13 +21,27 @@ export function resolveLanding(args: {
   search: string;
   startParam: string | null | undefined;
   serverTarget: string | null | undefined;
+  preferStudent?: boolean;
 }): string {
-  const { pathname, search, startParam, serverTarget } = args;
+  const { pathname, search, startParam, serverTarget, preferStudent } = args;
   const atRoot = pathname === "/" || pathname === "";
   const mapped = startParamToPath(startParam);
   if (mapped && atRoot) return mapped.path;
   if (!atRoot && pathname !== "/dashboard") return pathname + stripTrack(search);
+  // The server's teacher default is the only target the mode overrides; a start_param-mapped one is kept.
+  if (preferStudent && serverTarget === "/tg/teacher") return "/dashboard";
   return serverTarget || "/dashboard";
+}
+
+/**
+ * Should the default landing be the student app? Only for a dual user (teacher + student, not admin) whose
+ * stored device mode is "student". `roles` comes from tg-miniapp-auth; an older server that does not send it
+ * (or anything malformed) means "no" — today's behaviour.
+ */
+export function studentModeLanding(roles: unknown, storedMode: AppMode): boolean {
+  if (!Array.isArray(roles)) return false;
+  const list = roles.filter((r): r is string => typeof r === "string");
+  return storedMode === "student" && isDualRole(list);
 }
 
 /**

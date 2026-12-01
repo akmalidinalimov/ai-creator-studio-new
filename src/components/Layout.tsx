@@ -6,6 +6,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { LogOut, Settings, LayoutDashboard } from "lucide-react";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { CourseSwitcher } from "@/components/CourseSwitcher";
+import { ModeSwitch, useModeSwitch } from "@/components/ModeSwitch";
 
 /** Static brand squares (from the logo's pixel motif) scattered in abstract
  *  spots — top-right cluster + bottom-left accent. No animation; both themes. */
@@ -51,6 +52,7 @@ export const TopNav = () => {
   const navigate = useNavigate();
   const loc = useLocation();
   const { t } = useTranslation();
+  const modeSwitch = useModeSwitch();
 
   const initials = (user?.user_metadata?.name || user?.email || "?")
     .split(/[\s@]/)[0]
@@ -78,6 +80,9 @@ export const TopNav = () => {
           </nav>
         </div>
         <div className="flex min-w-0 items-center gap-1">
+          {/* A student who also teaches (teacher + student roles, not admin) flips between the two apps.
+              Renders nothing for everyone else; emoji-only on phones so the bar fits at 360px. */}
+          <ModeSwitch compact />
           {/* Students in two or more courses pick the one the pages show (renders nothing otherwise). */}
           {!isStaff && <CourseSwitcher />}
           <LanguageSwitcher />
@@ -98,6 +103,12 @@ export const TopNav = () => {
               {!isStaff && (
                 <DropdownMenuItem asChild>
                   <Link to="/dashboard"><LayoutDashboard className="mr-2 h-4 w-4" /> {t("nav.dashboard")}</Link>
+                </DropdownMenuItem>
+              )}
+              {modeSwitch.isDual && (
+                <DropdownMenuItem onSelect={modeSwitch.switchMode}>
+                  <span className="mr-2 inline-flex h-4 w-4 items-center justify-center" aria-hidden>{modeSwitch.emoji}</span>
+                  {modeSwitch.label}
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem asChild>

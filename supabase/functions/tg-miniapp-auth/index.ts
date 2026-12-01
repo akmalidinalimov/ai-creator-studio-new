@@ -1,6 +1,6 @@
 // tg-miniapp-auth — the Telegram Mini App auth bridge (PUBLIC, verify_jwt=false).
 //
-// POST { initData } → { session:{access_token,refresh_token}, target_path } | { error }
+// POST { initData } → { session:{access_token,refresh_token}, target_path, roles } | { error }
 // POST { initData, open:{src,ref,path} } → the same, plus the watch button's OPEN signal (cold:true)
 // POST { initData, mode:"open", src, ref, path } → { ok } — the open signal of a cached-session re-open:
 //      same HMAC check + rate limit, profile by telegram_id ONLY, never links, never mints (open.ts).
@@ -246,11 +246,15 @@ Deno.serve(async (req) => {
   // Role-aware landing: teacher/admin/superadmin default to the teacher Mini App (/tg/teacher).
   // An explicit student start_param still wins inside targetPath(). Best-effort — a role read
   // failure falls back to the student default (never blocks sign-in).
+  // The role list rides along so the Mini App can send a dual user (student + teacher) whose device is in
+  // student mode to the student app instead of /tg/teacher (src/lib/telegram/landing.ts). [] on a failed read.
   let isStaff = false;
+  let roles: string[] = [];
   try {
     const { data: roleRows } = await admin.from("user_roles").select("role").eq("user_id", outcome.profileId);
-    isStaff = (roleRows || []).some((r: { role: string }) => r.role === "teacher" || r.role === "admin" || r.role === "superadmin");
+    roles = (roleRows || []).map((r: { role: string }) => r.role);
+    isStaff = roles.some((r) => r === "teacher" || r === "admin" || r === "superadmin");
   } catch { /* fall back to student default */ }
 
-  return json({ session, target_path: targetPath(v.startParam, isStaff) });
+  return json({ session, target_path: targetPath(v.startParam, isStaff), roles });
 });

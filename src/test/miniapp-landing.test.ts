@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { fastPathRedirect, parentOf, resolveLanding } from "@/lib/telegram/landing";
+import { fastPathRedirect, parentOf, resolveLanding, studentModeLanding } from "@/lib/telegram/landing";
 import { backTarget } from "@/lib/telegram/useTelegramBackButton";
 
 const C = "0b6f4e1c-2a3d-4e5f-8a9b-0c1d2e3f4a5b";
@@ -34,6 +34,32 @@ describe("resolveLanding (fresh Mini App sign-in)", () => {
   for (const [name, args, want] of cases) {
     it(name, () => expect(resolveLanding(args)).toBe(want));
   }
+});
+
+describe("dual user (student who also teaches) in student mode", () => {
+  it("the root and /dashboard go to the student app instead of /tg/teacher", () => {
+    expect(resolveLanding({ pathname: "/", search: "", startParam: null, serverTarget: "/tg/teacher", preferStudent: true })).toBe("/dashboard");
+    expect(resolveLanding({ pathname: "/dashboard", search: "", startParam: null, serverTarget: "/tg/teacher", preferStudent: true })).toBe("/dashboard");
+  });
+  it("teacher mode (or no preference) keeps /tg/teacher", () => {
+    expect(resolveLanding({ pathname: "/", search: "", startParam: null, serverTarget: "/tg/teacher", preferStudent: false })).toBe("/tg/teacher");
+    expect(resolveLanding({ pathname: "/", search: "", startParam: null, serverTarget: "/tg/teacher" })).toBe("/tg/teacher");
+  });
+  it("deep links and start_params are untouched by the mode", () => {
+    expect(resolveLanding({ pathname: "/tg/teacher/grade", search: "", startParam: null, serverTarget: "/tg/teacher", preferStudent: true })).toBe("/tg/teacher/grade");
+    expect(resolveLanding({ pathname: "/", search: "", startParam: `c_${C}`, serverTarget: `/continue/${C}`, preferStudent: true })).toBe(`/continue/${C}`);
+    expect(resolveLanding({ pathname: "/dashboard", search: "", startParam: "hw", serverTarget: "/homework", preferStudent: true })).toBe("/homework");
+  });
+  it("studentModeLanding: only a dual user with a stored student mode", () => {
+    expect(studentModeLanding(["student", "teacher"], "student")).toBe(true);
+    expect(studentModeLanding(["student", "teacher"], "teacher")).toBe(false);
+    expect(studentModeLanding(["teacher"], "student")).toBe(false);
+    expect(studentModeLanding(["admin", "teacher", "student"], "student")).toBe(false);
+    expect(studentModeLanding(["superadmin", "teacher", "student"], "student")).toBe(false);
+    expect(studentModeLanding(undefined, "student")).toBe(false); // an older server without `roles`
+    expect(studentModeLanding("teacher,student", "student")).toBe(false);
+    expect(studentModeLanding([1, "teacher"], "student")).toBe(false);
+  });
 });
 
 describe("fastPathRedirect (already signed in)", () => {

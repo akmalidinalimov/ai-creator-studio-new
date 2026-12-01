@@ -1,14 +1,24 @@
-import { createContext, useContext, useEffect, useRef, useState, ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, ReactNode } from "react";
 import { Session, User } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
-import { AppRole, resolveRole, hasSuperadmin } from "@/lib/roles";
+import { AppMode, AppRole, effectiveRole, hasSuperadmin, isDualRole } from "@/lib/roles";
+import { readAppMode, writeAppMode } from "@/lib/appMode";
 import { isGenuineSignIn, stableUser } from "@/lib/authEvents";
 import i18n from "@/i18n";
 
 interface AuthCtx {
   session: Session | null;
   user: User | null;
+  /** The role the UI routes on: effectiveRole(dbRoles, mode). For a dual user it follows `mode`. */
   role: AppRole | null;
+  /** The raw user_roles of the signed-in user ([] while loading / signed out). */
+  dbRoles: string[];
+  /** True for a student who also teaches (teacher + student, not admin) — they get the mode switch. */
+  isDual: boolean;
+  /** This device's mode for a dual user (default "teacher"). Ignored for everyone else. */
+  mode: AppMode;
+  /** Switch a dual user's mode on this device (persisted in localStorage). Routing is the caller's job. */
+  setMode: (m: AppMode) => void;
   /** True if the user holds the superadmin role. `role` is "admin" for them. */
   isSuperadmin: boolean;
   loading: boolean;
@@ -20,6 +30,10 @@ const Ctx = createContext<AuthCtx>({
   session: null,
   user: null,
   role: null,
+  dbRoles: [],
+  isDual: false,
+  mode: "teacher",
+  setMode: () => {},
   isSuperadmin: false,
   loading: true,
   signOut: async () => {},
@@ -29,7 +43,8 @@ const Ctx = createContext<AuthCtx>({
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<User | null>(null);
-  const [role, setRole] = useState<AppRole | null>(null);
+  const [dbRoles, setDbRoles] = useState<string[]>([]);
+  const [mode, setModeState] = useState<AppMode>("teacher");
   const [isSuperadmin, setIsSuperadmin] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -49,8 +64,10 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     // A newer load (or a sign-out) superseded this one — drop the stale result.
     if (reqId !== roleReqRef.current) return;
     const roles = (data ?? []).map((r: any) => r.role as string);
-    // Centralized precedence (handles superadmin >= admin) — see src/lib/roles.ts.
-    setRole(resolveRole(roles));
+    // Centralized precedence (handles superadmin >= admin, and a dual user's mode) — see src/lib/roles.ts.
+    // Roles and this user's stored mode land in the same render, so `role` never flashes the wrong mode.
+    setDbRoles(roles);
+    setModeState(readAppMode(uid));
     setIsSuperadmin(hasSuperadmin(roles));
   };
 
@@ -128,7 +145,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         // Sign-out: invalidate any in-flight role load and reset.
         roleReqRef.current++;
         prevUserIdRef.current = null;
-        setRole(null);
+        setDbRoles([]);
+        setModeState("teacher");
         setIsSuperadmin(false);
       }
     });
@@ -156,8 +174,17 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     if (user) await loadRole(user.id);
   };
 
+  const uid = user?.id ?? null;
+  const setMode = useCallback((m: AppMode) => {
+    writeAppMode(uid, m);
+    setModeState(m);
+  }, [uid]);
+
+  const role = useMemo(() => effectiveRole(dbRoles, mode), [dbRoles, mode]);
+  const isDual = useMemo(() => isDualRole(dbRoles), [dbRoles]);
+
   return (
-    <Ctx.Provider value={{ session, user, role, isSuperadmin, loading, signOut, refreshRole }}>
+    <Ctx.Provider value={{ session, user, role, dbRoles, isDual, mode, setMode, isSuperadmin, loading, signOut, refreshRole }}>
       {children}
     </Ctx.Provider>
   );
