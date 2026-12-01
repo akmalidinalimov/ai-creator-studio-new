@@ -36,22 +36,22 @@ describe("describeIntakeRefusal (the /intake form)", () => {
     status: "cross_course_refused", reason: "cross_course", current_group: "2-GURUH VIP 5.0",
     current_course: "AI CREATORS 5.0", target_course: "AI CREATORS CHALLENGE 6.0",
   };
-  it("salesperson: names group + both courses + waiting count, no override", () => {
+  it("salesperson: names group + both courses, says only an admin moves, no override", () => {
     const d = describeIntakeRefusal({ ...base, old_course_waiting: 2, can_override: false }, "@ali_v");
     expect(d.title).toContain("Boshqa kurs");
     expect(d.detail).toContain("@ali_v");
     expect(d.detail).toContain('"2-GURUH VIP 5.0"');
     expect(d.detail).toContain("AI CREATORS 5.0");
-    expect(d.detail).toContain("AI CREATORS CHALLENGE 6.0 faqat yangi o'quvchilar uchun");
-    expect(d.detail).toContain("2 ta vazifa hali baholanmagan");
+    expect(d.detail).toContain("AI CREATORS CHALLENGE 6.0 kursiga uni faqat admin ko'chira oladi");
+    expect(d.detail).not.toContain("faqat yangi o'quvchilar");
     expect(d.canOverride).toBe(false);
-    expect(d.overrideNote).toContain("admin ham o'tkaza olmaydi");
+    expect(d.overrideNote).toBeNull();
   });
-  it("signed-in admin with 0 waiting: override offered with its consequence spelled out", () => {
-    const d = describeIntakeRefusal({ ...base, old_course_waiting: 0, can_override: true }, "ali_v");
+  it("signed-in admin: override offered with its consequence spelled out (the old course stays)", () => {
+    const d = describeIntakeRefusal({ ...base, old_course_waiting: 2, can_override: true }, "ali_v");
     expect(d.canOverride).toBe(true);
-    expect(d.detail).toContain("baholanmagan vazifa yo'q");
-    expect(d.overrideNote).toContain("qolgan vazifalarini endi topshira olmaydi");
+    expect(d.overrideNote).toContain("reyting 0 dan boshlanadi");
+    expect(d.overrideNote).toContain("AI CREATORS 5.0 kursi ham saqlanadi");
   });
   it("override refused while homework waits / non-admin / failed check", () => {
     expect(describeIntakeRefusal({ ...base, reason: "old_course_waiting", old_course_waiting: 3 }, "a").detail).toContain("3 ta vazifa");
@@ -62,7 +62,7 @@ describe("describeIntakeRefusal (the /intake form)", () => {
   });
   it("an older server without the new fields still renders a sensible refusal", () => {
     const d = describeIntakeRefusal({ status: "cross_course_refused" }, "a");
-    expect(d.detail).toContain("boshqa kursga o'tkazib bo'lmaydi");
+    expect(d.detail).toContain("faqat admin ko'chira oladi");
     expect(d.canOverride).toBe(false);
   });
   it("same-course move note only when something waits", () => {
@@ -88,17 +88,18 @@ describe("classifyGroupMoves (admin bulk move / group CSV)", () => {
     expect(plan.cross).toEqual([]);
     expect(plan.blocked).toEqual([]);
   });
-  it("cross-course with waiting (or uncounted) work is blocked; with 0 waiting it only needs a confirm", () => {
+  it("waiting (or uncounted) work never blocks a cross-course move: it only needs a confirm", () => {
     const plan = classifyGroupMoves([
       row({ userId: "a", waiting: 2 }),
       row({ userId: "b", waiting: 0 }),
       row({ userId: "c", waiting: null }),
     ], to6);
     expect(plan.cross.map((r) => r.userId)).toEqual(["a", "b", "c"]);
-    expect(plan.blocked.map((r) => r.userId)).toEqual(["a", "c"]);
-    expect(plan.blockedWaiting).toBe(2);
-    expect(blockedMoveText(plan)).toContain("2 talabani");
-    expect(crossMoveConfirmText({ ...plan, blocked: [] })).toContain("AI CREATORS 5.0");
+    expect(plan.blocked).toEqual([]);
+    const t = crossMoveConfirmText(plan);
+    expect(t).toContain("3 talaba AI CREATORS 5.0 kursidan AI CREATORS CHALLENGE 6.0 kursiga");
+    expect(t).toContain("2 ta vazifa hali baholanmagan");
+    expect(blockedMoveText({ ...plan, blocked: [plan.cross[0]], blockedWaiting: 2 })).toContain("1 talabani");
   });
   it("a target group with no course cannot be judged cross-course (same as the server)", () => {
     expect(classifyGroupMoves([row({ waiting: 5 })], { groupId: "gx", courseId: null, courseTitle: null }).cross).toEqual([]);
@@ -113,45 +114,31 @@ describe("transferDecision (group page → «Talaba qo'shish»)", () => {
     expect(transferDecision(plan)).toEqual({ kind: "go" });
   });
 
-  it("waiting homework in the old course blocks the transfer, even for an admin", () => {
+  it("waiting homework never blocks: a confirm that keeps the old course", () => {
     const plan = classifyGroupMoves([row({ waiting: 2 })], to6);
-    const d = transferDecision(plan, { unenroll: true });
-    expect(d.kind).toBe("blocked");
-    if (d.kind === "blocked") expect(d.text).toContain("2 ta vazifa hali baholanmagan");
-  });
-
-  it("0 waiting asks for a confirm and names the old course's enrollment to remove", () => {
-    const plan = classifyGroupMoves([row({ waiting: 0 })], to6);
-    const d = transferDecision(plan, { unenroll: true });
-    expect(d.kind).toBe("confirm");
-    if (d.kind !== "confirm") return;
-    expect(d.fromCourseIds).toEqual([C5]);
-    // Every consequence the admin must see before they agree.
-    expect(d.text).toContain("AI CREATORS 5.0");
-    expect(d.text).toContain("AI CREATORS CHALLENGE 6.0");
-    expect(d.text).toContain("0 dan boshlaydi");          // the new course's rating starts at zero
-    expect(d.text).toContain("topshira olmaydi");          // the old course's remaining homework
-    expect(d.text).toContain("darslari yopiladi");         // the old course's access closes
-    expect(d.text).toContain("2-GURUH VIP 5.0");           // which group they come from
-  });
-
-  it("without unenroll the confirm never promises to close the old course", () => {
-    const plan = classifyGroupMoves([row({ waiting: 0 })], to6);
     const d = transferDecision(plan);
     expect(d.kind).toBe("confirm");
-    if (d.kind === "confirm") expect(d.text).not.toContain("darslari yopiladi");
+    if (d.kind !== "confirm") return;
+    // Every consequence the admin must see before they agree.
+    expect(d.text).toContain("AI CREATORS 5.0");
+    expect(d.text).toContain("AI CREATORS CHALLENGE 6.0 asosiy kurs bo'ladi");
+    expect(d.text).toContain("Reyting 0 dan boshlanadi");     // the new course's rating starts at zero
+    expect(d.text).toContain("kursi ham saqlanadi");          // the old course is kept
+    expect(d.text).toContain("2 ta vazifa hali baholanmagan"); // its waiting work stays with its teacher
+    expect(d.text).toContain("2-GURUH VIP 5.0");              // which group they come from
+    expect(d.text).not.toContain("yopiladi");                 // nothing is closed any more
+    expect(d.text).not.toContain("topshira olmaydi");
   });
 
-  it("the target course is never listed as an enrollment to remove", () => {
+  it("0 waiting: no waiting line; several students are counted", () => {
     const plan = classifyGroupMoves([
       row({ userId: "a", waiting: 0 }),
       row({ userId: "b", fromGroupId: "g4", fromCourseId: "c4", fromCourseTitle: "AI CREATORS 4.0", waiting: 0 }),
     ], to6);
-    const d = transferDecision(plan, { unenroll: true });
+    const d = transferDecision(plan);
     if (d.kind !== "confirm") throw new Error("expected confirm");
-    expect(d.fromCourseIds.sort()).toEqual(["c4", C5].sort());
-    expect(d.fromCourseIds).not.toContain(C6);
     expect(d.text).toContain("2 talaba");
+    expect(d.text).not.toContain("baholanmagan");
   });
 });
 
@@ -240,12 +227,12 @@ describe("loadGroupMovePlan", () => {
       { user_id: "b", score: 9, score_is_stale: false, course_id: C5 },
     ],
   };
-  it("real shapes: a is blocked (2 waiting), b needs a confirm, c and d are not cross-course", async () => {
+  it("real shapes: a (2 waiting) and b cross courses and only need a confirm; c and d do not", async () => {
     const plan = await loadGroupMovePlan(fakeDb(T), ["a", "b", "c", "d"], "g6");
     expect(plan.targetCourseTitle).toBe("AI CREATORS CHALLENGE 6.0");
     expect(plan.cross.map((r) => r.userId).sort()).toEqual(["a", "b"]);
-    expect(plan.blocked.map((r) => r.userId)).toEqual(["a"]);
-    expect(plan.blockedWaiting).toBe(2);
+    expect(plan.blocked).toEqual([]); // waiting homework no longer blocks (20261201050203)
+    expect(plan.blockedWaiting).toBe(0);
   });
   it("any read error throws: never move students that could not be checked", async () => {
     for (const t of ["profiles", "groups", "courses", "homework_submissions"]) {

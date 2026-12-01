@@ -64,10 +64,10 @@ Deno.test("decide: override asked without a verified admin is refused", () => {
   );
 });
 
-Deno.test("decide: an admin override is refused while old-course homework waits", () => {
+Deno.test("decide: an admin move is allowed even while old-course homework waits (the old course stays)", () => {
   assertEquals(
     decideCourseMove(facts({ oldCourseWaiting: 1 }), { requested: true, adminId: "admin-1" }),
-    { kind: "refused", reason: "old_course_waiting" },
+    { kind: "override", adminId: "admin-1" },
   );
 });
 
@@ -78,10 +78,10 @@ Deno.test("decide: an admin override with 0 waiting is allowed and names the adm
   );
 });
 
-Deno.test("decide: an override can never pass on an uncounted waiting total", () => {
+Deno.test("decide: an uncounted waiting total does not block an admin move (it no longer matters)", () => {
   assertEquals(
     decideCourseMove(facts({ oldCourseWaiting: null }), { requested: true, adminId: "admin-1" }),
-    { kind: "refused", reason: "check_failed" },
+    { kind: "override", adminId: "admin-1" },
   );
 });
 
@@ -95,10 +95,10 @@ Deno.test("decide: a group whose course is unknown (read fine) is treated as sam
   assertEquals(decideCourseMove(facts({ toCourseId: null }), NO), { kind: "same_course" });
 });
 
-Deno.test("overridePossible: only cross-course with exactly 0 waiting", () => {
+Deno.test("overridePossible: any move between courses", () => {
   assertEquals(overridePossible(facts({ oldCourseWaiting: 0 })), true);
-  assertEquals(overridePossible(facts({ oldCourseWaiting: 3 })), false);
-  assertEquals(overridePossible(facts({ oldCourseWaiting: null })), false);
+  assertEquals(overridePossible(facts({ oldCourseWaiting: 3 })), true);
+  assertEquals(overridePossible(facts({ oldCourseWaiting: null })), true);
   assertEquals(overridePossible(facts({ toGroupId: G5B, toCourseId: C5, oldCourseWaiting: 0 })), false);
 });
 
@@ -190,7 +190,7 @@ Deno.test("load: a 5.0 student with 2 waiting (1 ungraded + 1 stale) moving to a
   assertEquals(f.toCourseTitle, "AI CREATORS CHALLENGE 6.0");
   assertEquals(f.oldCourseWaiting, 2);
   assertEquals(f.lookupFailed, false);
-  assertEquals(decideCourseMove(f, { requested: true, adminId: "a" }), { kind: "refused", reason: "old_course_waiting" });
+  assertEquals(decideCourseMove(f, { requested: true, adminId: "a" }), { kind: "override", adminId: "a" });
 });
 
 Deno.test("load: the target group's own course beats the caller's course hint", async () => {
@@ -225,12 +225,12 @@ Deno.test("load: a thrown read never escapes; it is a failed lookup", async () =
   assertEquals(f.lookupFailed, true);
 });
 
-Deno.test("load: a failed waiting count is null — informational for a same-course move, blocks an override", async () => {
+Deno.test("load: a failed waiting count is null — informational only, never blocks an admin move", async () => {
   const same = await loadCourseMoveFacts(fakeDb(LIVE, { failOn: "homework_submissions" }), { userId: "u1", fromGroupId: G5, toGroupId: G5B, toCourseId: C5 });
   assertEquals(same.oldCourseWaiting, null);
   assertEquals(decideCourseMove(same, NO), { kind: "same_course" });
   const cross = await loadCourseMoveFacts(fakeDb(LIVE, { failOn: "homework_submissions" }), { userId: "u1", fromGroupId: G5, toGroupId: G6, toCourseId: C6 });
-  assertEquals(decideCourseMove(cross, { requested: true, adminId: "a" }), { kind: "refused", reason: "check_failed" });
+  assertEquals(decideCourseMove(cross, { requested: true, adminId: "a" }), { kind: "override", adminId: "a" });
 });
 
 Deno.test("load: a failed course-title read still decides (titles only feed messages)", async () => {
@@ -238,7 +238,7 @@ Deno.test("load: a failed course-title read still decides (titles only feed mess
   assertEquals(f.lookupFailed, false);
   assertEquals(f.fromCourseTitle, null);
   assertEquals(decideCourseMove(f, NO), { kind: "refused", reason: "cross_course" });
-  assertStringIncludes(refusalMessage(f, "cross_course"), "boshqa kursga o'tkazib bo'lmaydi");
+  assertStringIncludes(refusalMessage(f, "cross_course"), "faqat admin bittalab ko'chira oladi");
 });
 
 // ---- admin identity ----
@@ -264,14 +264,13 @@ Deno.test("adminIdFromBearer: only a real admin session counts; the publishable 
 
 // ---- messages / audit ----
 
-Deno.test("messages: the default refusal names the group, both courses and the waiting count", () => {
+Deno.test("messages: the default refusal names the group and both courses, and says only an admin moves", () => {
   const f = facts({ fromCourseTitle: "AI CREATORS 5.0", toCourseTitle: "AI CREATORS CHALLENGE 6.0", oldCourseWaiting: 2 });
   const m = refusalMessage(f, "cross_course");
   assertStringIncludes(m, "2-GURUH VIP 5.0");
   assertStringIncludes(m, "AI CREATORS 5.0");
-  assertStringIncludes(m, "AI CREATORS CHALLENGE 6.0 faqat yangi o'quvchilar uchun");
-  assertStringIncludes(m, "2 ta vazifa hali baholanmagan");
-  assertStringIncludes(refusalMessage({ ...f, oldCourseWaiting: 0 }, "cross_course"), "baholanmagan vazifa yo'q");
+  assertStringIncludes(m, "AI CREATORS CHALLENGE 6.0 kursiga faqat admin bittalab ko'chira oladi");
+  assert(!m.includes("faqat yangi o'quvchilar"));
   assertStringIncludes(refusalMessage(f, "old_course_waiting"), "2 ta vazifa");
   assert(refusalMessage(f, "override_not_admin").includes("admin"));
   assert(refusalMessage(f, "check_failed").includes("Qayta urinib"));

@@ -9,9 +9,11 @@
 // does not judge placements at all: the database does). dbMoveRefusalText() turns that refusal into its
 // Uzbek sentence.
 //
-// Why a move between courses is refused: a teacher's access follows the student's CURRENT group, so moving a
-// 5.0 student into a Challenge 6.0 group hands their waiting 5.0 homework to the 6.0 teachers and takes it
-// from the 5.0 teacher. An admin may override only when nothing waits in the old course.
+// 2026-12-01 (owner: "As an admin, I should be able to easily move students from one course to another"): an admin
+// may always move a student to another course. The new course becomes the MAIN one (group, rating from 0, boards,
+// reminders) and the old course stays as a SECOND course (scg_mirror_main_group, migration 20261201050203): access
+// to it is unchanged and its homework, graded or waiting, stays with its own teacher (homework follows the task's
+// course since multi-course PR 2). Only the sales /intake form, the bot and a CSV list still refuse such a move.
 
 // The few PostgREST reads loadGroupMovePlan makes. The app's `supabase` client fits; tests pass a fake.
 type Db = { from: (table: string) => any };
@@ -93,16 +95,12 @@ export function describeIntakeRefusal(d: IntakeRefusal, username: string): {
   // Default refusal (reason "cross_course", or an older server without a reason).
   const detail = [
     `${who} allaqachon ${grp} guruhida (${from}).`,
-    `${to} faqat yangi o'quvchilar uchun — uni boshqa kursga o'tkazib bo'lmaydi.`,
-    waiting,
-    canOverride ? "" : "Savol bo'lsa, admin bilan bog'laning.",
+    `${to} kursiga uni faqat admin ko'chira oladi.`,
+    canOverride ? "" : "Admin bilan bog'laning.",
   ].filter(Boolean).join(" ");
-  const pending = d.old_course_waiting ?? null;
   const overrideNote = canOverride
-    ? `Admin: eski kursda baholanmagan vazifa yo'q, shuning uchun o'tkazish mumkin. Talaba ${from} kursining qolgan vazifalarini endi topshira olmaydi.`
-    : pending !== null && pending > 0
-      ? `${pending} ta vazifa baholanmaguncha admin ham o'tkaza olmaydi.`
-      : null;
+    ? `Admin: ko'chirsangiz, ${to} asosiy kurs bo'ladi (reyting 0 dan boshlanadi), ${from} kursi ham saqlanadi. ${waiting}`.trim()
+    : null;
   return { title: "⛔ Boshqa kursdagi talaba", detail, canOverride, overrideNote };
 }
 
@@ -129,7 +127,7 @@ export type MovePlan = {
   targetCourseTitle: string | null;
   /** Students whose current group belongs to another course than the target group. */
   cross: MoveRow[];
-  /** Cross-course students with homework still waiting (or an uncounted total): never movable, even by an admin. */
+  /** Never filled since 2026-12-01 (a move keeps the old course, so waiting homework no longer blocks it). */
   blocked: MoveRow[];
   /** Waiting homework across `blocked`. */
   blockedWaiting: number;
@@ -143,7 +141,8 @@ export function classifyGroupMoves(
   const cross = rows.filter((r) =>
     !!r.fromGroupId && r.fromGroupId !== target.groupId &&
     !!r.fromCourseId && !!target.courseId && r.fromCourseId !== target.courseId);
-  const blocked = cross.filter((r) => r.waiting === null || r.waiting > 0);
+  // Waiting homework no longer blocks a move: the old course stays as a second course and keeps its teacher.
+  const blocked: MoveRow[] = [];
   return {
     targetCourseId: target.courseId,
     targetCourseTitle: target.courseTitle,
@@ -235,68 +234,55 @@ export function blockedMoveText(plan: MovePlan): string {
   return `${n} talabani boshqa kursga (${plan.targetCourseTitle || "tanlangan kurs"}) o'tkazib bo'lmaydi: eski kursida ${plan.blockedWaiting} ta vazifa hali baholanmagan. Avval ustoz ularni baholashi kerak.`;
 }
 
-/** Uzbek confirm text for a cross-course move an admin may still make (0 waiting). */
-export function crossMoveConfirmText(plan: MovePlan): string {
-  const from = [...new Set(plan.cross.map((r) => r.fromCourseTitle || "boshqa kurs"))].join(", ");
-  return `${plan.cross.length} talaba boshqa kursdan (${from}) ${plan.targetCourseTitle || "tanlangan kurs"} guruhiga o'tkaziladi.\n\n` +
-    `Eski kursda baholanmagan vazifa yo'q. Lekin ular eski kursning qolgan vazifalarini endi topshira olmaydi, eski baholarini esa yangi guruh ustozlari ko'radi.\n\n` +
-    `Qoida: yangi kurs faqat yangi o'quvchilar uchun. Baribir o'tkazasizmi?`;
-}
-
 /**
- * A deliberate single-student TRANSFER into another course's group (the group page's "Talaba qo'shish").
- * crossMoveConfirmText above is the BULK text and leaves the old course's access alone; a transfer also
- * closes the old course, which is what moving a student to a new course means in practice.
- *
- * Every line is a real consequence, verified in the code it describes:
- *  - the old course's lessons close (the enrollment row is deleted; an admin can re-add it in
- *    Talabalar → Boshqarish, so this step is reversible);
- *  - they can no longer hand in the REST of the old course's homework (student_assignable_homework offers
- *    only the current group's course), and the new group's teachers see their old grades;
- *  - the new course's rating starts at 0: user_course_join_floor (migration 20260929192010) drops XP earned
- *    before this course from this course's board and from the weekly prize snapshot. Their account XP
- *    history is NOT touched, and the floor still holds after the old enrollment is removed, because it also
- *    recognises a mover by their earlier lesson/homework XP of another course.
+ * Uzbek confirm text for a move into another course's group (bulk "Guruhga ko'chirish" and the group page's
+ * "Talaba qo'shish"). Every line is a real consequence, verified in the code it describes (2026-12-01):
+ *  - the new course becomes the main one and its rating starts at 0: user_course_join_floor (20260929192010)
+ *    drops XP earned before the student joined it; challenge points of an earlier course no longer carry over
+ *    (20261201050203). Account XP history is not touched;
+ *  - the old course stays as a second course: scg_mirror_main_group keeps its row and sync_group_enrollment never
+ *    removes its enrollment, so access to it is exactly what it was (an unpublished course stays closed on the
+ *    website, as before), and homework_group_for_submission keeps its homework (graded or waiting) with the old
+ *    course's teacher.
  */
-export function transferConfirmText(plan: MovePlan, opts?: { unenroll?: boolean }): string {
+export function crossMoveConfirmText(plan: MovePlan): string {
   const from = [...new Set(plan.cross.map((r) => r.fromCourseTitle || "boshqa kurs"))].join(", ");
   const to = plan.targetCourseTitle || "tanlangan kurs";
   const who = plan.cross.length > 1 ? `${plan.cross.length} talaba` : "Talaba";
   const fromGroup = plan.cross.length === 1 ? plan.cross[0]?.fromGroupName : null;
+  const waiting = plan.cross.reduce((s, r) => s + (r.waiting ?? 0), 0);
   const lines = [
     `${who} ${from} kursidan ${to} kursiga ko'chiriladi${fromGroup ? ` (eski guruh: ${fromGroup})` : ""}.`,
     "",
-    "• Eski kursda baholanmagan vazifa yo'q.",
-    `• ${to} reytingida 0 dan boshlaydi: eski kursda yiqqan ball yangi kurs reytingiga va mukofot hisobiga qo'shilmaydi.`,
-    "• Eski kursning qolgan vazifalarini endi topshira olmaydi; baholangan ishlari tarixda qoladi.",
+    `• ${to} asosiy kurs bo'ladi: guruh, reyting va eslatmalar shu kursda. Reyting 0 dan boshlanadi.`,
+    `• ${from} kursi ham saqlanadi (o'chirilmaydi): undagi vazifa va baholari o'sha kurs ustozida qoladi.`,
   ];
-  if (opts?.unenroll) {
-    lines.push(`• Eski kurs (${from}) darslari yopiladi. Kerak bo'lsa, Talabalar → Boshqarish'da qaytarib belgilash mumkin.`);
-  }
+  if (waiting > 0) lines.push(`• Eski kursda ${waiting} ta vazifa hali baholanmagan: ularni ham eski kurs ustozi baholaydi.`);
   lines.push("", "Ko'chirilsinmi?");
   return lines.join("\n");
+}
+
+/** The same text for one deliberate transfer (the group page's "Talaba qo'shish"). */
+export function transferConfirmText(plan: MovePlan): string {
+  return crossMoveConfirmText(plan);
 }
 
 export type TransferDecision =
   /** No course boundary is crossed: place the student exactly as before. */
   | { kind: "go" }
-  /** Never movable, even by an admin: homework still waits for a grade in the old course. */
+  /** Kept for older callers; never returned since 2026-12-01 (waiting homework no longer blocks a move). */
   | { kind: "blocked"; text: string }
-  /** An admin may proceed after confirming; fromCourseIds are the enrollments a transfer removes. */
-  | { kind: "confirm"; text: string; fromCourseIds: string[] };
+  /** An admin may proceed after confirming. */
+  | { kind: "confirm"; text: string };
 
 /**
- * Pure: what an admin screen must do before placing these students into the target group. The database
- * guard (trg_profiles_aa_course_move_guard) stays the final word — it refuses a cross-course write whose
- * old course still has waiting homework even when this says "confirm", because homework can arrive in
- * between.
+ * Pure: what an admin screen must do before placing these students into the target group. The old course is
+ * never closed by a move: the student keeps both courses (owner, 2026-11-29).
  */
-export function transferDecision(plan: MovePlan, opts?: { unenroll?: boolean }): TransferDecision {
+export function transferDecision(plan: MovePlan): TransferDecision {
   if (plan.blocked.length) return { kind: "blocked", text: blockedMoveText(plan) };
   if (!plan.cross.length) return { kind: "go" };
-  const fromCourseIds = [...new Set(plan.cross.map((r) => r.fromCourseId))]
-    .filter((c): c is string => !!c && c !== plan.targetCourseId);
-  return { kind: "confirm", text: transferConfirmText(plan, opts), fromCourseIds };
+  return { kind: "confirm", text: transferConfirmText(plan) };
 }
 
 /** The prefix of the database guard's refusal (profiles_course_move_guard, migration 20260930181010). */

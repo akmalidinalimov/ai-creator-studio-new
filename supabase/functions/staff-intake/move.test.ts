@@ -46,12 +46,11 @@ Deno.test("signed-in admin, 0 waiting: refused by default but the override is of
   }
 });
 
-Deno.test("signed-in admin, homework waiting: no override offered, and an override attempt is refused", () => {
+Deno.test("signed-in admin, homework waiting: the override is still offered and proceeds (the old course stays)", () => {
   const first = run(base({ oldCourseWaiting: 1 }), { admin: "admin-1" });
-  if (first.action === "respond") assertEquals(first.body.can_override, false);
+  if (first.action === "respond") assertEquals(first.body.can_override, true);
   const forced = run(base({ oldCourseWaiting: 1 }), { admin: "admin-1", override: true, confirm: true });
-  assertEquals(forced.action, "respond");
-  if (forced.action === "respond") assertEquals(forced.refused, "old_course_waiting");
+  assertEquals(forced, { action: "proceed", overrideAdminId: "admin-1" });
 });
 
 Deno.test("override asked without an admin session is refused (the access code is not an admin)", () => {
