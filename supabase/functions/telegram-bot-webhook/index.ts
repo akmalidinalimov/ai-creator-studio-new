@@ -1673,7 +1673,7 @@ async function runMigrationBroadcast(admin: any, mode: "test" | "all") {
       const b = BCAST_T[locale];
       const persona = await getPersona(admin, p.id);
       // Msg 1: announcement carrying the NEW persistent keyboard (passive refresh).
-      const r1 = await sendMessage(Number(p.telegram_id), b.body, keyboardFor(locale, persona));
+      const r1 = await sendMessage(Number(p.telegram_id), b.body, replyKeyboardFor(Number(p.telegram_id), locale, persona));
       const j1 = await r1.json().catch(() => ({}));
       if (!j1?.ok) throw new Error(j1?.description || `sendMessage failed`);
       // Msg 2: personal login button + profile shortcut.
@@ -1963,15 +1963,25 @@ async function getUserRoles(admin: any, userId: string): Promise<string[]> {
  * sweep (menu-sweep.ts) uses the same personaFor(). Also remembers a dual user's private chat for withModeRow.
  */
 async function getPersona(admin: any, userId: string): Promise<Persona> {
+  return (await resolveRoles(admin, userId)).ui;
+}
+
+/**
+ * Roles + both personas, and the dual-chat memory brought up to date on EVERY lookup (UI or role): a demoted user is
+ * forgotten at once, and a dual user's mode is re-read (so a cold isolate or a stale entry never picks the keyboard).
+ * The bot_mode read runs only for dual users.
+ */
+async function resolveRoles(admin: any, userId: string): Promise<{ roles: string[]; ui: Persona; role: Persona }> {
   const roles = await getUserRoles(admin, userId);
+  const role = personaFor(roles, null);
   if (!isDual(roles)) {
     forgetDualUser(userId);
-    return personaFor(roles, null);
+    return { roles, ui: role, role };
   }
   const st = await loadDualState(admin, userId);
-  const persona = personaFor(roles, st.mode);
-  rememberDualChat(userId, st.chatId, persona === "student" ? "student" : "teacher");
-  return persona;
+  const ui = personaFor(roles, st.mode);
+  rememberDualChat(userId, st.chatId, ui === "student" ? "student" : "teacher");
+  return { roles, ui, role };
 }
 
 /**
@@ -1980,7 +1990,7 @@ async function getPersona(admin: any, userId: string): Promise<Persona> {
  * opened) keeps working in student mode — the mode is a UI choice and must never turn a sent button dead.
  */
 async function getRolePersona(admin: any, userId: string): Promise<Persona> {
-  return personaFor(await getUserRoles(admin, userId), null);
+  return (await resolveRoles(admin, userId)).role;
 }
 
 /**
@@ -7865,7 +7875,8 @@ async function handleGroupTopicMessage(admin: any, msg: any) {
         // teacher there: no "wrong topic" redirect in front of their students, no skip row — silence, as for any
         // teacher's post. (Their own group's topic never reaches here: captured above as a student, whatever the mode.)
         const owners = (topicGroupIds ?? []).filter((gid) => gid !== grp.id);
-        if (owners.length && await isStaffUser(admin, profile.id)) {
+        // Dual users only (role-mode.ts): plain teachers / admins / students keep today's behaviour exactly.
+        if (owners.length && isDual(await getUserRoles(admin, profile.id))) {
           const taught = await teacherGroups(admin, profile.id);
           if (taught.some((g) => owners.includes(g.id))) {
             console.log("hw:group:teacher-post-in-taught-topic", JSON.stringify({ profile_id: profile.id, chatId, threadId, messageId }));

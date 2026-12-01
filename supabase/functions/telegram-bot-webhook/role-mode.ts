@@ -63,13 +63,13 @@ export const MODE_COPY: Record<Locale, { done: Record<BotMode, string>; failed: 
   ru: {
     done: { student: "✅ Режим ученика включён", teacher: "✅ Режим учителя включён" },
     failed: "⚠️ Не удалось сменить режим. Попробуйте ещё раз чуть позже.",
-    readOnly: "👁 Faqat o'qish rejimi. Chiqish: /admin",
+    readOnly: "👁 Только просмотр. Выход: /admin",
     notDual: "Эта кнопка только для тех, кто одновременно учитель и ученик.",
   },
   en: {
     done: { student: "✅ Student mode is on", teacher: "✅ Teacher mode is on" },
     failed: "⚠️ Couldn't switch the mode. Please try again in a moment.",
-    readOnly: "👁 Faqat o'qish rejimi. Chiqish: /admin",
+    readOnly: "👁 Read-only mode. Exit: /admin",
     notDual: "This button is only for people who are both a teacher and a student.",
   },
 };
@@ -158,6 +158,12 @@ export function isDualChat(chatId: number | null | undefined): boolean {
   return dualChats.has(Number(chatId));
 }
 
+/** The last mode this isolate saw for a dual user (null: none). */
+export function lastKnownMode(userId: string): BotMode | null {
+  const c = chatsByUser.get(userId);
+  return c === undefined ? null : (dualChats.get(c) ?? null);
+}
+
 /** The mode a dual user's private chat is in (null: not a known dual chat). */
 export function dualChatMode(chatId: number | null | undefined): BotMode | null {
   return dualChats.get(Number(chatId)) ?? null;
@@ -179,14 +185,27 @@ export async function loadDualState(admin: Db, userId: string): Promise<{ mode: 
   try {
     const { data, error } = await admin.from("profiles").select("bot_mode, telegram_id").eq("id", userId).maybeSingle();
     if (!error) return { mode: normBotMode(data?.bot_mode), chatId: Number(data?.telegram_id) || null };
-    await logHealthOnce(admin, "bot_mode_read_failed", "profiles.bot_mode", {
-      error: String(error?.message ?? error).slice(0, 200),
+    // Only a MISSING column (PR A not applied yet) means teacher mode; a transient error keeps the last mode this
+    // isolate saw, so a blip never flips a student-mode user's keyboard back to the teacher one.
+    const missing = isMissingColumn(error);
+    await logHealthOnce(admin, "bot_mode_read_failed", missing ? "profiles.bot_mode:missing" : "profiles.bot_mode:error", {
+      error: String(error?.message ?? error).slice(0, 200), missing_column: missing,
     }, { source: "telegram-bot-webhook" });
+    const fallback = missing ? null : lastKnownMode(userId);
     const { data: d2 } = await admin.from("profiles").select("telegram_id").eq("id", userId).maybeSingle();
-    return { mode: null, chatId: Number(d2?.telegram_id) || null };
+    return { mode: fallback, chatId: Number(d2?.telegram_id) || null };
   } catch (_e) {
-    return { mode: null, chatId: null };
+    return { mode: lastKnownMode(userId), chatId: null };
   }
+}
+
+/** Postgres 42703 undefined_column (or PostgREST's message for it). */
+export function isMissingColumn(error: unknown): boolean {
+  const e = error as { code?: unknown; message?: unknown } | null;
+  if (!e) return false;
+  if (String(e.code ?? "") === "42703") return true;
+  const m = String(e.message ?? "");
+  return /bot_mode/.test(m) && /does not exist|could not find/i.test(m);
 }
 
 export type ModeWrite = { ok: true } | { ok: false; reason: string };

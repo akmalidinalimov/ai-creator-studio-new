@@ -10,6 +10,7 @@ import {
   forgetDualUser,
   isDual,
   isDualChat,
+  isMissingColumn,
   isSelfGrade,
   loadDualState,
   MODE_COPY,
@@ -277,4 +278,93 @@ Deno.test("resetChatCommands: deleteMyCommands on that chat only; a failure is r
   assertEquals(await resetChatCommands(db, down.call, 777, "live"), "failed");
   assertEquals(db.actions("menu_button_sync_failed").length, 1);
   assertEquals(db.actions("menu_button_sync_failed")[0].details.method, "deleteMyCommands");
+});
+
+Deno.test("loadDualState: a TRANSIENT read error keeps the last mode seen; only a missing column means teacher", async () => {
+  _resetDualChats();
+  rememberDualChat("p1", 501, "student");
+  const db = new FakeDb({ profiles: [{ id: "p1", telegram_id: 501 }], admin_actions: [] });
+  const failing = (err: { message: string; code?: string }) => ({
+    from: (t: string) => {
+      const q = db.from(t);
+      if (t !== "profiles") return q;
+      // deno-lint-ignore no-explicit-any
+      const qq = q as any; // eslint-disable-line @typescript-eslint/no-explicit-any
+      const sel = qq.select.bind(qq);
+      qq.select = (cols: string) => String(cols).includes("bot_mode")
+        ? { eq: () => ({ maybeSingle: () => Promise.resolve({ data: null, error: err }) }) }
+        : sel(cols);
+      return qq;
+    },
+  });
+  assertEquals(await loadDualState(failing({ message: "upstream timeout", code: "57014" }), "p1"), { mode: "student", chatId: 501 });
+  assertEquals(await loadDualState(failing({ message: "column profiles.bot_mode does not exist", code: "42703" }), "p1"), { mode: null, chatId: 501 });
+  assertEquals(await loadDualState({ from: () => { throw new Error("boom"); } }, "p1"), { mode: "student", chatId: null });
+  // (the missing-column key was already logged today by the test above: once a day per isolate)
+  assertEquals(db.actions("bot_mode_read_failed").some((r) => r.details.missing_column === false), true);
+  assertEquals(isMissingColumn({ code: "42703" }), true);
+  assertEquals(isMissingColumn({ message: "Could not find the 'bot_mode' column of 'profiles'" }), true);
+  assertEquals(isMissingColumn({ message: "timeout" }), false);
+  assertEquals(isMissingColumn(null), false);
+  assertEquals(MODE_COPY.ru.readOnly.includes("Faqat"), false);
+  assertEquals(MODE_COPY.en.readOnly.includes("Faqat"), false);
+  _resetDualChats();
+});
+
+Deno.test("sweep: the dual lookup is never fatal — a failing student-role read sweeps everyone as before", async () => {
+  const db = world({ 3: "student" });
+  // deno-lint-ignore no-explicit-any
+  const flaky: any = {
+    from: (t: string) => {
+      const q = db.from(t);
+      if (t !== "user_roles") return q;
+      // deno-lint-ignore no-explicit-any
+      const qq = q as any; // eslint-disable-line @typescript-eslint/no-explicit-any
+      const eq = qq.eq.bind(qq);
+      qq.eq = (c: string, v: unknown) => c === "role" && v === "student"
+        ? { in: () => Promise.resolve({ data: null, error: { message: "timeout" } }) }
+        : eq(c, v);
+      return qq;
+    },
+  };
+  const { targets, error } = await loadSweepTargets(flaky);
+  assertEquals(error, null);
+  assertEquals(targets.find((t) => t.id === id(3))?.role, "teacher");
+  assertEquals(targets.length, 6);
+});
+
+Deno.test("sweep: dual lookups are chunked (no unbounded .in())", async () => {
+  const n = 250;
+  const tid = (i: number) => `b0000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+  const db = new FakeDb({
+    platform_settings: [], app_settings: [], courses: [], groups: [], admin_actions: [],
+    user_roles: Array.from({ length: n }, (_, i) => [{ user_id: tid(i), role: "teacher" }, { user_id: tid(i), role: "student" }]).flat(),
+    profiles: Array.from({ length: n }, (_, i) => ({
+      id: tid(i), telegram_id: 5000 + i, preferred_locale: "uz", status: "active", archived_at: null, bot_mode: i % 2 ? "student" : null,
+    })),
+  });
+  let maxIn = 0;
+  // deno-lint-ignore no-explicit-any
+  const spy: any = {
+    from: (t: string) => {
+      const q = db.from(t);
+      // deno-lint-ignore no-explicit-any
+      const qq = q as any; // eslint-disable-line @typescript-eslint/no-explicit-any
+      const inn = qq.in.bind(qq);
+      const sel = qq.select.bind(qq);
+      let cols = "";
+      qq.select = (c: string) => { cols = String(c ?? ""); return sel(c); };
+      // the NEW reads only: user_roles by user_id, profiles' bot_mode (the staff profile read is pre-existing)
+      qq.in = (c: string, vs: unknown[]) => {
+        if ((t === "user_roles" && c === "user_id") || (t === "profiles" && cols.includes("bot_mode"))) maxIn = Math.max(maxIn, vs.length);
+        return inn(c, vs);
+      };
+      return qq;
+    },
+  };
+  const { targets, error } = await loadSweepTargets(spy);
+  assertEquals(error, null);
+  assertEquals(targets.filter((t) => t.role === "student" && t.resetCommands).length, n / 2);
+  assertEquals(targets.filter((t) => t.role === "teacher").length, n / 2);
+  assertEquals(maxIn, 100);
 });

@@ -317,6 +317,37 @@ async function readProfiles(admin: Db, filter: (q: Db) => Db): Promise<{ rows: R
   return { rows, error: "too many pages" };
 }
 
+export const DUAL_CHUNK = 100;
+
+/**
+ * Of these teachers, the teacher-and-student users in student mode (role-mode.ts). Never fails the sweep: a read
+ * error returns what was decided so far for complete chunks only — no partial guess — or nothing.
+ */
+async function readStudentModeDuals(admin: Db, teacherIds: string[], rolesOf: Map<string, string[]>): Promise<string[]> {
+  const out: string[] = [];
+  try {
+    const students = new Set<string>();
+    for (let i = 0; i < teacherIds.length; i += DUAL_CHUNK) {
+      const ids = teacherIds.slice(i, i + DUAL_CHUNK);
+      const { data, error } = await admin.from("user_roles").select("user_id, role").eq("role", "student").in("user_id", ids);
+      if (error) return [];
+      for (const r of (data ?? []) as { user_id: string }[]) students.add(r.user_id);
+    }
+    const dualIds = teacherIds.filter((u) => isDual([...(rolesOf.get(u) ?? []), ...(students.has(u) ? ["student"] : [])]));
+    for (let i = 0; i < dualIds.length; i += DUAL_CHUNK) {
+      const ids = dualIds.slice(i, i + DUAL_CHUNK);
+      const { data, error } = await admin.from("profiles").select("id, bot_mode").in("id", ids);
+      if (error) return out; // e.g. the bot_mode column not there yet: those users stay teachers, as before
+      for (const m of (data ?? []) as { id: string; bot_mode: unknown }[]) {
+        if (personaFor([...(rolesOf.get(m.id) ?? []), "student"], normBotMode(m.bot_mode)) === "student") out.push(m.id);
+      }
+    }
+    return out;
+  } catch (_e) {
+    return [];
+  }
+}
+
 /** The members to sweep, sorted by profile id (the cursor order). Never throws. */
 export async function loadSweepTargets(admin: Db): Promise<{ targets: SweepTarget[]; error: string | null }> {
   try {
@@ -335,21 +366,13 @@ export async function loadSweepTargets(admin: Db): Promise<{ targets: SweepTarge
     // 'student'. Only teachers are looked up. A bot_mode read error (the column not there yet) = teacher, as before.
     const resetIds = new Set<string>();
     const teacherIds = [...staffRole.entries()].filter(([, r]) => r === "teacher").map(([u]) => u);
+    // NON-FATAL by design: any read error here skips dual detection (everyone swept exactly as before) and the pass
+    // goes on. Ids are chunked so no request URL grows with the staff list.
     if (teacherIds.length) {
-      const { data: st, error: sErr } = await admin.from("user_roles").select("user_id, role").eq("role", "student").in("user_id", teacherIds);
-      if (sErr) return { targets: [], error: `user_roles(student): ${sErr.message ?? sErr}` };
-      for (const r of (st ?? []) as { user_id: string; role: string }[]) rolesOf.set(r.user_id, [...(rolesOf.get(r.user_id) ?? []), "student"]);
-      const dualIds = teacherIds.filter((u) => isDual(rolesOf.get(u) ?? []));
-      if (dualIds.length) {
-        const { data: modes, error: mErr } = await admin.from("profiles").select("id, bot_mode").in("id", dualIds);
-        if (!mErr) {
-          for (const m of (modes ?? []) as { id: string; bot_mode: unknown }[]) {
-            if (personaFor(rolesOf.get(m.id) ?? [], normBotMode(m.bot_mode)) === "student") {
-              staffRole.delete(m.id); // shown as a student…
-              resetIds.add(m.id); // …but still swept (below) and their teacher "/" list dropped
-            }
-          }
-        }
+      const dual = await readStudentModeDuals(admin, teacherIds, rolesOf);
+      for (const u of dual) {
+        staffRole.delete(u); // shown as a student…
+        resetIds.add(u); // …but still swept (below) and their teacher "/" list dropped
       }
     }
 
