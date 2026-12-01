@@ -724,7 +724,8 @@ export default function LessonPage() {
               <ChevronRight className="size-4 flex-none" />
             </Button>
 
-            <Button variant="ghost" block onClick={() => navigate("/lessons")}>
+            {/* THIS lesson's course, never "whichever course was last active" (owner 2026-12-01). */}
+            <Button variant="ghost" block onClick={() => navigate(courseId ? `/lessons?course=${courseId}` : "/lessons")}>
               <BookOpen className="size-4" />
               {t("lesson.courseModules")}
             </Button>

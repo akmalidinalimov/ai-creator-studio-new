@@ -24,6 +24,8 @@ export interface UseActiveCourse {
   /** null = no course is picked (one course, or still loading): pages keep their old choice. */
   activeCourseId: string | null;
   setActiveCourseId: (id: string) => void;
+  /** The student's main course (their group's course) when it is readable, else null. */
+  mainCourseId: string | null;
   loading: boolean;
 }
 
@@ -109,5 +111,11 @@ export function useActiveCourse(): UseActiveCourse {
     [uid],
   );
 
-  return { courses, activeCourseId: resolveActiveCourse(courses, saved), setActiveCourseId, loading };
+  return {
+    courses,
+    activeCourseId: resolveActiveCourse(courses, saved),
+    setActiveCourseId,
+    mainCourseId: courses.find((c) => c.isMain)?.id ?? null,
+    loading,
+  };
 }

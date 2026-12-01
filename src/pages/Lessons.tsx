@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronRight, Play } from "lucide-react";
@@ -10,7 +10,7 @@ import { formatXp } from "@/lib/xp";
 import { cn } from "@/lib/utils";
 import { aggregateHomeworkState, getHomeworkStateChip, type AssignableItem } from "@/lib/homeworkAssignable";
 import { useActiveCourse } from "@/hooks/useActiveCourse";
-import { preferActive } from "@/lib/activeCourse";
+import { chooseCourse } from "@/lib/activeCourse";
 import {
   ProgressRing,
   SectionHeader,
@@ -50,7 +50,10 @@ interface ModuleRec {
 export default function Lessons() {
   const { user } = useAuth();
   // The course switcher (TopNav): Darslar shows the picked course (null for a one-course student = old choice).
-  const { activeCourseId, loading: courseLoading } = useActiveCourse();
+  const { activeCourseId, mainCourseId, loading: courseLoading } = useActiveCourse();
+  // ?course=<id>: the course a link asks for ("Kurs Modullari" under a lesson, the Dashboard's "Kursim" card).
+  const [searchParams] = useSearchParams();
+  const requestedCourseId = searchParams.get("course");
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
 
@@ -141,7 +144,7 @@ export default function Lessons() {
           const allModules = modulesByCourse.get(c.id) || [];
           const accessibleModules = limit == null ? allModules : allModules.filter((m, i) => i < limit || m.alwaysOpen);
           const orderedLessons = accessibleModules.flatMap((m) => m.lessons);
-          return { id: c.id as string, title: c.title as string, moduleLimit: limit, allModules, orderedLessons };
+          return { id: c.id as string, title: c.title as string, published: c.published !== false, moduleLimit: limit, allModules, orderedLessons };
         });
 
         const allAccessibleLessonIds = perCourse.flatMap((c) => c.orderedLessons.map((l) => l.id));
@@ -168,9 +171,20 @@ export default function Lessons() {
           return { ...c, total, doneCount, nextLesson, lastActivityMs };
         });
         ranked.sort((a, b) => (b.lastActivityMs - a.lastActivityMs) || (b.doneCount - a.doneCount));
-        const pool = preferActive(ranked, activeCourseId, (c) => c.id);
-        const primary =
-          pool.find((c) => c.nextLesson && c.doneCount < c.total) || pool.find((c) => c.nextLesson) || pool[0];
+        // The linked course, else the switcher's pick, else the student's main course — never an old, unpublished one
+        // by default (owner 2026-12-01: Darslar showed AI CREATORS 5.0). See chooseCourse (lib/activeCourse.ts).
+        const primary = chooseCourse(
+          ranked,
+          { requested: requestedCourseId, active: activeCourseId, main: mainCourseId },
+          (pool) => pool.find((c) => c.nextLesson && c.doneCount < c.total) || pool.find((c) => c.nextLesson) || pool[0],
+        );
+        if (!primary) {
+          // Only old (unpublished) courses: nothing current to show.
+          if (cancelled) return;
+          setEnrolled(false);
+          setLoading(false);
+          return;
+        }
 
         if (cancelled) return;
         setCourseId(primary.id);
@@ -185,7 +199,7 @@ export default function Lessons() {
       }
     })();
     return () => { cancelled = true; };
-  }, [user, reloadKey, activeCourseId, courseLoading]);
+  }, [user, reloadKey, activeCourseId, mainCourseId, courseLoading, requestedCourseId]);
 
   // Module-end homework rows — independent, non-blocking fetch (see homeworkByModule above).
   useEffect(() => {

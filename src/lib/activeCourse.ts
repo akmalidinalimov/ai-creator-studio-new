@@ -67,3 +67,33 @@ export function preferActive<T>(rows: readonly T[], activeCourseId: string | nul
 export function onlyActive<T>(rows: readonly T[], activeCourseId: string | null, courseOf: (r: T) => string | null | undefined): T[] {
   return activeCourseId ? rows.filter((r) => courseOf(r) === activeCourseId) : rows.slice();
 }
+
+/**
+ * Which course the Darslar page (and the Dashboard's "Kursim" card) shows — owner 2026-12-01: "whenever a student
+ * clicks on course modules … it should be showing the lessons for that specific course" (it showed an OLD course,
+ * AI CREATORS 5.0, because the page took the most recently active enrollment). In order:
+ *   1. the course the link names (?course=…, e.g. "Kurs Modullari" under a lesson) when the user is enrolled in it;
+ *   2. otherwise only PUBLISHED courses are considered (an old, unpublished course is never the default — staff can
+ *      still read unpublished courses, students cannot);
+ *   3. the switcher's pick, then the student's MAIN course (their group's course);
+ *   4. then `fallback` (the old "most active course" rule) over the published ones; null when nothing is published.
+ */
+export function chooseCourse<T extends { id: string; published: boolean }>(
+  rows: readonly T[],
+  opts: { requested?: string | null; active?: string | null; main?: string | null },
+  fallback: (published: T[]) => T | undefined,
+): T | null {
+  const want = (id: string | null | undefined) => (id ? id.toLowerCase() : null);
+  const requested = want(opts.requested);
+  if (requested) {
+    const r = rows.find((c) => c.id.toLowerCase() === requested);
+    if (r) return r;
+  }
+  const published = rows.filter((c) => c.published);
+  for (const id of [want(opts.active), want(opts.main)]) {
+    if (!id) continue;
+    const r = published.find((c) => c.id.toLowerCase() === id);
+    if (r) return r;
+  }
+  return fallback(published) ?? null;
+}

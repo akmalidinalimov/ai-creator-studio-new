@@ -13,7 +13,7 @@ import { reportClientError } from "@/lib/beacon";
 import { readStatsRow, displayRank } from "@/lib/studentStats";
 import { DailyTasksCard } from "@/components/challenge/DailyTasksCard";
 import { useActiveCourse } from "@/hooks/useActiveCourse";
-import { preferActive } from "@/lib/activeCourse";
+import { chooseCourse } from "@/lib/activeCourse";
 import {
   Hero,
   StatTile,
@@ -97,7 +97,7 @@ interface StatsRow {
 export default function Dashboard() {
   const { user } = useAuth();
   // The course switcher (TopNav): the resume card follows the picked course (null for a one-course student).
-  const { activeCourseId } = useActiveCourse();
+  const { activeCourseId, mainCourseId } = useActiveCourse();
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [courses, setCourses] = useState<CourseRow[]>([]);
@@ -263,7 +263,8 @@ export default function Dashboard() {
     return () => { cancelled = true; };
   }, [user, reloadKey]);
 
-  const resume = pickResume(preferActive(courses, activeCourseId, (c) => c.id));
+  // The switcher's pick, else the main course, else the most active PUBLISHED course (never an old one by default).
+  const resume = chooseCourse(courses, { active: activeCourseId, main: mainCourseId }, (pool) => pickResume(pool)) ?? undefined;
   const hasAnyProgress = courses.some((c) => c.completed > 0);
   const totalXp = stats?.totalXp ?? 0;
   // First-run/empty per brief: 0 progress = no XP AND no completed lessons anywhere.
@@ -452,8 +453,8 @@ export default function Dashboard() {
 
                 {resume && (
                   <>
-                    <SectionHeader title={t("home.myCourseTitle")} action={<Link to="/lessons">{t("home.myCourseAction")}</Link>} />
-                    <Link to="/lessons" className="block">
+                    <SectionHeader title={t("home.myCourseTitle")} action={<Link to={`/lessons?course=${resume.id}`}>{t("home.myCourseAction")}</Link>} />
+                    <Link to={`/lessons?course=${resume.id}`} className="block">
                       <Card className="flex items-center gap-3 cursor-pointer hover:bg-tint/40 transition-colors">
                         <ProgressRing pct={resume.total > 0 ? Math.round((resume.completed / resume.total) * 100) : 0} size={48} />
                         <div className="flex-1 min-w-0">
