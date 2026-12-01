@@ -11,8 +11,8 @@
 //
 // 2026-12-01 (owner: "As an admin, I should be able to easily move students from one course to another"): an admin
 // may always move a student to another course. The new course becomes the MAIN one (group, rating from 0, boards,
-// reminders) and the old course stays as a SECOND course (scg_mirror_main_group, migration 20261201050203): its
-// lessons stay open and its homework, graded or waiting, stays with its own teacher (homework follows the task's
+// reminders) and the old course stays as a SECOND course (scg_mirror_main_group, migration 20261201050203): access
+// to it is unchanged and its homework, graded or waiting, stays with its own teacher (homework follows the task's
 // course since multi-course PR 2). Only the sales /intake form, the bot and a CSV list still refuse such a move.
 
 // The few PostgREST reads loadGroupMovePlan makes. The app's `supabase` client fits; tests pass a fake.
@@ -99,7 +99,7 @@ export function describeIntakeRefusal(d: IntakeRefusal, username: string): {
     canOverride ? "" : "Admin bilan bog'laning.",
   ].filter(Boolean).join(" ");
   const overrideNote = canOverride
-    ? `Admin: ko'chirsangiz, ${to} asosiy kurs bo'ladi (reyting 0 dan boshlanadi), ${from} kursi ham qoladi. ${waiting}`.trim()
+    ? `Admin: ko'chirsangiz, ${to} asosiy kurs bo'ladi (reyting 0 dan boshlanadi), ${from} kursi ham saqlanadi. ${waiting}`.trim()
     : null;
   return { title: "⛔ Boshqa kursdagi talaba", detail, canOverride, overrideNote };
 }
@@ -240,9 +240,10 @@ export function blockedMoveText(plan: MovePlan): string {
  *  - the new course becomes the main one and its rating starts at 0: user_course_join_floor (20260929192010)
  *    drops XP earned before the student joined it; challenge points of an earlier course no longer carry over
  *    (20261201050203). Account XP history is not touched;
- *  - the old course stays as a second course: scg_mirror_main_group keeps its row, sync_group_enrollment never
- *    removes its enrollment, so its lessons stay open, student_assignable_homework still offers its tasks, and
- *    homework_group_for_submission keeps its homework (graded or waiting) with the old course's teacher.
+ *  - the old course stays as a second course: scg_mirror_main_group keeps its row and sync_group_enrollment never
+ *    removes its enrollment, so access to it is exactly what it was (an unpublished course stays closed on the
+ *    website, as before), and homework_group_for_submission keeps its homework (graded or waiting) with the old
+ *    course's teacher.
  */
 export function crossMoveConfirmText(plan: MovePlan): string {
   const from = [...new Set(plan.cross.map((r) => r.fromCourseTitle || "boshqa kurs"))].join(", ");
@@ -254,7 +255,7 @@ export function crossMoveConfirmText(plan: MovePlan): string {
     `${who} ${from} kursidan ${to} kursiga ko'chiriladi${fromGroup ? ` (eski guruh: ${fromGroup})` : ""}.`,
     "",
     `• ${to} asosiy kurs bo'ladi: guruh, reyting va eslatmalar shu kursda. Reyting 0 dan boshlanadi.`,
-    `• ${from} kursi ham qoladi: darslari ochiq, qolgan vazifalarini topshira oladi, ularni o'sha kurs ustozi baholaydi.`,
+    `• ${from} kursi ham saqlanadi (o'chirilmaydi): undagi vazifa va baholari o'sha kurs ustozida qoladi.`,
   ];
   if (waiting > 0) lines.push(`• Eski kursda ${waiting} ta vazifa hali baholanmagan: ularni ham eski kurs ustozi baholaydi.`);
   lines.push("", "Ko'chirilsinmi?");

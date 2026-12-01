@@ -51,7 +51,7 @@ describe("describeIntakeRefusal (the /intake form)", () => {
     const d = describeIntakeRefusal({ ...base, old_course_waiting: 2, can_override: true }, "ali_v");
     expect(d.canOverride).toBe(true);
     expect(d.overrideNote).toContain("reyting 0 dan boshlanadi");
-    expect(d.overrideNote).toContain("AI CREATORS 5.0 kursi ham qoladi");
+    expect(d.overrideNote).toContain("AI CREATORS 5.0 kursi ham saqlanadi");
   });
   it("override refused while homework waits / non-admin / failed check", () => {
     expect(describeIntakeRefusal({ ...base, reason: "old_course_waiting", old_course_waiting: 3 }, "a").detail).toContain("3 ta vazifa");
@@ -123,7 +123,7 @@ describe("transferDecision (group page → «Talaba qo'shish»)", () => {
     expect(d.text).toContain("AI CREATORS 5.0");
     expect(d.text).toContain("AI CREATORS CHALLENGE 6.0 asosiy kurs bo'ladi");
     expect(d.text).toContain("Reyting 0 dan boshlanadi");     // the new course's rating starts at zero
-    expect(d.text).toContain("kursi ham qoladi");             // the old course is kept
+    expect(d.text).toContain("kursi ham saqlanadi");          // the old course is kept
     expect(d.text).toContain("2 ta vazifa hali baholanmagan"); // its waiting work stays with its teacher
     expect(d.text).toContain("2-GURUH VIP 5.0");              // which group they come from
     expect(d.text).not.toContain("yopiladi");                 // nothing is closed any more
