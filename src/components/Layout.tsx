@@ -5,6 +5,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { LogOut, Settings, LayoutDashboard } from "lucide-react";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
+import { CourseSwitcher } from "@/components/CourseSwitcher";
 
 /** Static brand squares (from the logo's pixel motif) scattered in abstract
  *  spots — top-right cluster + bottom-left accent. No animation; both themes. */
@@ -76,7 +77,9 @@ export const TopNav = () => {
             )}
           </nav>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex min-w-0 items-center gap-1">
+          {/* Students in two or more courses pick the one the pages show (renders nothing otherwise). */}
+          {!isStaff && <CourseSwitcher />}
           <LanguageSwitcher />
           <DropdownMenu>
             <DropdownMenuTrigger asChild>

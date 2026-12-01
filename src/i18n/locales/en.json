@@ -43,6 +43,9 @@
     "offlineBody": "Check your connection and try again."
   },
   "nav": {
+    "courseSwitcher": "Course",
+    "courseSwitcherTitle": "Choose a course",
+    "courseSwitcherMain": "main",
     "dashboard": "Dashboard",
     "courses": "Courses",
     "users": "Users",

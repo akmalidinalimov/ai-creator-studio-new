@@ -12,6 +12,8 @@ import { loadCourseRows, pickResume, type CourseRow, type EnrollmentRow } from "
 import { reportClientError } from "@/lib/beacon";
 import { readStatsRow, displayRank } from "@/lib/studentStats";
 import { DailyTasksCard } from "@/components/challenge/DailyTasksCard";
+import { useActiveCourse } from "@/hooks/useActiveCourse";
+import { preferActive } from "@/lib/activeCourse";
 import {
   Hero,
   StatTile,
@@ -94,6 +96,8 @@ interface StatsRow {
 
 export default function Dashboard() {
   const { user } = useAuth();
+  // The course switcher (TopNav): the resume card follows the picked course (null for a one-course student).
+  const { activeCourseId } = useActiveCourse();
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [courses, setCourses] = useState<CourseRow[]>([]);
@@ -259,7 +263,7 @@ export default function Dashboard() {
     return () => { cancelled = true; };
   }, [user, reloadKey]);
 
-  const resume = pickResume(courses);
+  const resume = pickResume(preferActive(courses, activeCourseId, (c) => c.id));
   const hasAnyProgress = courses.some((c) => c.completed > 0);
   const totalXp = stats?.totalXp ?? 0;
   // First-run/empty per brief: 0 progress = no XP AND no completed lessons anywhere.

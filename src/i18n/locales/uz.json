@@ -43,6 +43,9 @@
     "offlineBody": "Internetga ulaning va qayta urinib ko'ring."
   },
   "nav": {
+    "courseSwitcher": "Kurs",
+    "courseSwitcherTitle": "Kursni tanlang",
+    "courseSwitcherMain": "asosiy",
     "dashboard": "Bosh sahifa",
     "courses": "Kurslar",
     "users": "Foydalanuvchilar",

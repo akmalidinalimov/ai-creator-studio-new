@@ -5,6 +5,8 @@ import { ArrowLeft, CheckCircle2, ChevronRight, ClipboardCheck, Clock, Plus, Sta
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { PageShell } from "@/components/Layout";
+import { useActiveCourse } from "@/hooks/useActiveCourse";
+import { onlyActive } from "@/lib/activeCourse";
 import { cn } from "@/lib/utils";
 import { formatXp } from "@/lib/xp";
 import { effectiveLeafGrades } from "@/lib/homeworkStats";
@@ -83,7 +85,7 @@ interface SubmissionRaw {
     id: string;
     title: string;
     max_score: number;
-    modules: { title: string | null; position: number | null } | null;
+    modules: { title: string | null; position: number | null; course_id?: string | null } | null;
   } | null;
 }
 
@@ -105,6 +107,8 @@ interface HwItem {
   media: MediaItem[];
   scoredBy: string | null;
   xpEarned: number;
+  /** The task's course (the course switcher shows one course at a time). */
+  courseId: string | null;
 }
 
 type FilterKind = "all" | "waiting" | "graded";
@@ -148,6 +152,8 @@ export default function Homework() {
   const [pickerLoading, setPickerLoading] = useState(false);
   const [pickerError, setPickerError] = useState(false);
   const [pickerItems, setPickerItems] = useState<AssignableItem[]>([]);
+  const [pickerCourseByModule, setPickerCourseByModule] = useState<Map<string, string>>(new Map());
+  const { activeCourseId } = useActiveCourse();
   const [stage, setStage] = useState<"list" | "upload">("list");
   const [pickedItem, setPickedItem] = useState<AssignableItem | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -162,7 +168,7 @@ export default function Homework() {
         const subsRes = await supabase
           .from("homework_submissions")
           .select(
-            "id, assignment_id, submitted_at, submitted_text, submitted_image_url, media, score, score_feedback, score_feedback_voice_path, score_feedback_voice_file_id, score_is_stale, scored_by, scored_at, previous_attempts, homework_assignments(id, title, max_score, modules(title, position))",
+            "id, assignment_id, submitted_at, submitted_text, submitted_image_url, media, score, score_feedback, score_feedback_voice_path, score_feedback_voice_file_id, score_is_stale, scored_by, scored_at, previous_attempts, homework_assignments(id, title, max_score, modules(title, position, course_id))",
           )
           .eq("user_id", user.id)
           .order("submitted_at", { ascending: false });
@@ -221,6 +227,7 @@ export default function Homework() {
             media: Array.isArray(r.media) ? r.media : [],
             scoredBy: r.scored_by,
             xpEarned: xpByAssignment.get(r.assignment_id) || 0,
+            courseId: r.homework_assignments?.modules?.course_id ?? null,
           };
         });
         setItems(built);
@@ -251,12 +258,15 @@ export default function Homework() {
     };
   }, [user, reloadKey]);
 
+  // The course switcher (TopNav): with two or more courses, only the active course's homework is listed and counted.
+  const shownItems = useMemo(() => onlyActive(items, activeCourseId, (i) => i.courseId), [items, activeCourseId]);
+
   const { gradedCount, waitingCount, avg10 } = useMemo(() => {
     let graded = 0;
     let waiting = 0;
     let earned = 0;
     let maxScored = 0;
-    items.forEach((it) => {
+    shownItems.forEach((it) => {
       if (it.status === "graded") {
         graded++;
         earned += it.effectiveScore ?? 0;
@@ -270,13 +280,21 @@ export default function Homework() {
       waitingCount: waiting,
       avg10: maxScored > 0 ? +((earned / maxScored) * 10).toFixed(1) : null,
     };
-  }, [items]);
+  }, [shownItems]);
 
   const filteredItems = useMemo(() => {
-    if (filter === "graded") return items.filter((i) => i.status === "graded");
-    if (filter === "waiting") return items.filter((i) => i.status !== "graded");
-    return items;
-  }, [items, filter]);
+    if (filter === "graded") return shownItems.filter((i) => i.status === "graded");
+    if (filter === "waiting") return shownItems.filter((i) => i.status !== "graded");
+    return shownItems;
+  }, [shownItems, filter]);
+
+  // The picker follows the active course too. A task whose course could not be read stays listed (never hidden).
+  const shownPickerItems = useMemo(
+    () => (activeCourseId
+      ? pickerItems.filter((r) => { const c = pickerCourseByModule.get(r.module_id); return !c || c === activeCourseId; })
+      : pickerItems),
+    [pickerItems, pickerCourseByModule, activeCourseId],
+  );
 
   const selected = selectedId ? (items.find((i) => i.id === selectedId) ?? null) : null;
   // Telegram's native ← from the graded-homework detail goes back to the list, not off the page
@@ -328,6 +346,12 @@ export default function Homework() {
       const { data, error } = await supabase.rpc("student_assignable_homework" as any);
       if (error) throw error;
       const rows = ((data as any[]) || []) as AssignableItem[];
+      // Each task's course, for the course switcher (best effort: a failed read just lists every task).
+      const moduleIds = [...new Set(rows.map((r) => r.module_id).filter(Boolean))];
+      if (moduleIds.length) {
+        const { data: mods } = await supabase.from("modules").select("id, course_id").in("id", moduleIds);
+        setPickerCourseByModule(new Map(((mods as any[]) || []).map((m) => [m.id as string, m.course_id as string])));
+      }
       setPickerItems(rows);
       if (preselectAssignmentId) {
         const match = rows.find((r) => r.assignment_id === preselectAssignmentId);
@@ -522,7 +546,7 @@ export default function Homework() {
           <p className="text-sm font-semibold text-muted-foreground">{t("homework.subtitle")}</p>
         </div>
 
-        {items.length === 0 ? (
+        {shownItems.length === 0 ? (
           <EmptyState
             icon="📝"
             title={t("homework.emptyTitle")}
@@ -653,10 +677,10 @@ export default function Homework() {
                     </Button>
                   }
                 />
-              ) : pickerItems.length === 0 ? (
+              ) : shownPickerItems.length === 0 ? (
                 <EmptyState icon="🎉" title={t("homework.picker.emptyTitle")} body={t("homework.picker.emptyBody")} />
               ) : (
-                <PickerList items={pickerItems} onSelect={selectPickerItem} t={t} locale={locale} />
+                <PickerList items={shownPickerItems} onSelect={selectPickerItem} t={t} locale={locale} />
               )}
             </div>
           ) : (

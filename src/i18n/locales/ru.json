@@ -43,6 +43,9 @@
     "offlineBody": "Проверьте подключение и повторите попытку."
   },
   "nav": {
+    "courseSwitcher": "Курс",
+    "courseSwitcherTitle": "Выберите курс",
+    "courseSwitcherMain": "основной",
     "dashboard": "Главная",
     "courses": "Курсы",
     "users": "Пользователи",
