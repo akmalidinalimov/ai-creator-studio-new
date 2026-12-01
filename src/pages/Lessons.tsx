@@ -9,6 +9,8 @@ import { PageShell } from "@/components/Layout";
 import { formatXp } from "@/lib/xp";
 import { cn } from "@/lib/utils";
 import { aggregateHomeworkState, getHomeworkStateChip, type AssignableItem } from "@/lib/homeworkAssignable";
+import { useActiveCourse } from "@/hooks/useActiveCourse";
+import { preferActive } from "@/lib/activeCourse";
 import {
   ProgressRing,
   SectionHeader,
@@ -47,6 +49,8 @@ interface ModuleRec {
 
 export default function Lessons() {
   const { user } = useAuth();
+  // The course switcher (TopNav): Darslar shows the picked course (null for a one-course student = old choice).
+  const { activeCourseId, loading: courseLoading } = useActiveCourse();
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
 
@@ -70,7 +74,7 @@ export default function Lessons() {
   const [homeworkByModule, setHomeworkByModule] = useState<Map<string, AssignableItem[]>>(new Map());
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || courseLoading) return; // wait for the switcher, so the page loads once with the right course
     let cancelled = false;
     setLoading(true);
     setError(false);
@@ -164,8 +168,9 @@ export default function Lessons() {
           return { ...c, total, doneCount, nextLesson, lastActivityMs };
         });
         ranked.sort((a, b) => (b.lastActivityMs - a.lastActivityMs) || (b.doneCount - a.doneCount));
+        const pool = preferActive(ranked, activeCourseId, (c) => c.id);
         const primary =
-          ranked.find((c) => c.nextLesson && c.doneCount < c.total) || ranked.find((c) => c.nextLesson) || ranked[0];
+          pool.find((c) => c.nextLesson && c.doneCount < c.total) || pool.find((c) => c.nextLesson) || pool[0];
 
         if (cancelled) return;
         setCourseId(primary.id);
@@ -180,7 +185,7 @@ export default function Lessons() {
       }
     })();
     return () => { cancelled = true; };
-  }, [user, reloadKey]);
+  }, [user, reloadKey, activeCourseId, courseLoading]);
 
   // Module-end homework rows — independent, non-blocking fetch (see homeworkByModule above).
   useEffect(() => {
