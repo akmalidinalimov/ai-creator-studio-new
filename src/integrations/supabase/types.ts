@@ -735,6 +735,7 @@ export type Database = {
       }
       course_tiers: {
         Row: {
+          auto_unlock_next: boolean
           course_id: string
           created_at: string
           id: string
@@ -743,6 +744,7 @@ export type Database = {
           position: number
         }
         Insert: {
+          auto_unlock_next?: boolean
           course_id: string
           created_at?: string
           id?: string
@@ -751,6 +753,7 @@ export type Database = {
           position?: number
         }
         Update: {
+          auto_unlock_next?: boolean
           course_id?: string
           created_at?: string
           id?: string
@@ -864,6 +867,7 @@ export type Database = {
           enrolled_at: string
           id: string
           tier_id: string | null
+          unlocked_through: number | null
           user_id: string
         }
         Insert: {
@@ -871,6 +875,7 @@ export type Database = {
           enrolled_at?: string
           id?: string
           tier_id?: string | null
+          unlocked_through?: number | null
           user_id: string
         }
         Update: {
@@ -878,6 +883,7 @@ export type Database = {
           enrolled_at?: string
           id?: string
           tier_id?: string | null
+          unlocked_through?: number | null
           user_id?: string
         }
         Relationships: [

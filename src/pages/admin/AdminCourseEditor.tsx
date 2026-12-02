@@ -447,6 +447,16 @@ function CourseTiers({ courseId, moduleCount }: { courseId: string; moduleCount:
                 />
                 <span className="text-xs text-muted-foreground">{t("admin.tiers.ofModules", { n: moduleCount })}</span>
               </div>
+              {/* course_tiers.auto_unlock_next (20261202175500): a student who watched every lesson of their last open
+                  module gets the next one by itself. Never switch it on for a PAID limit (e.g. Premium = 5 modules). */}
+              <label className="flex items-center gap-1.5 text-xs text-muted-foreground" title={t("admin.tiers.autoUnlockHint")}>
+                <Switch
+                  checked={ti.auto_unlock_next === true}
+                  disabled={ti.module_limit == null}
+                  onCheckedChange={(v) => patchTier(ti.id, { auto_unlock_next: v })}
+                />
+                {t("admin.tiers.autoUnlock")}
+              </label>
               <Button size="sm" variant="ghost" onClick={() => removeTier(ti.id)}><Trash2 className="h-3.5 w-3.5 text-destructive" /></Button>
             </div>
           ))}

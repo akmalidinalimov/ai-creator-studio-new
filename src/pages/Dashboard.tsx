@@ -130,7 +130,7 @@ export default function Dashboard() {
         // rank, badges ∩ catalog join) — already secured + used by Profile.tsx/Leaderboard's
         // sibling RPCs. One round trip instead of four separate queries for the same numbers.
         supabase.rpc("profile_stats" as any, { uid: user.id }),
-        supabase.from("enrollments").select("course_id, tier_id, courses(*), course_tiers(module_limit)").eq("user_id", user.id),
+        supabase.from("enrollments").select("course_id, tier_id, unlocked_through, courses(*), course_tiers(module_limit)").eq("user_id", user.id),
         // Haftalik XP: CONFIRMED source per xp-data-sources.md — sum xp_events.amount over the
         // current Tashkent-Monday week. NOT user_group_rating_xp (leaderboard-only).
         supabase.from("xp_events" as any).select("amount").eq("user_id", user.id).gte("created_at", weekStartIso),
