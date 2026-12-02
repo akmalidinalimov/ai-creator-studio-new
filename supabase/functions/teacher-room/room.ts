@@ -1,4 +1,6 @@
-// teacher-room — the morning greeting and the evening thank-you + statistics in «KURATORLAR 6.0»
+// teacher-room — the morning greeting and the evening thank-you + statistics in the curators' groups
+// («KURATORLAR 6.0» since 20261011063000; one ROOM per course since 20261202042534: «KURATORLAR 7.0» gets the 7.0 post
+// and a second, titled message for CLAUDE STUDIO — owner 2026-12-02).
 // (migration 20261011063000). Pure rendering + one runOnce with injected I/O (room.test.ts runs it with fakes);
 // index.ts is the HTTP shell.
 //
@@ -9,7 +11,7 @@ import { logHealth } from "../_shared/edge.ts";
 import { escCap } from "../_shared/support-agent-card.ts";
 import { ageText, shortGroup } from "../_shared/teacher-questions.ts";
 import {
-  EVENING_CLOSINGS, EVENING_OPENERS, MORNING_CLOSINGS, MORNING_OPENERS, pick, tashkentDayNumber, WEEKDAY_LINES,
+  EVENING_CLOSINGS, EVENING_OPENERS, MORNING_CLOSINGS, MORNING_OPENERS, type Opener, pick, tashkentDayNumber, WEEKDAY_LINES,
 } from "./texts.ts";
 
 type Db = any;
@@ -53,13 +55,50 @@ function minutesText(m: number | null): string {
   return ageText(m * 60_000);
 }
 
+/** One curators' post: where it goes and which courses' groups it reports. */
+export type Room = {
+  key: string; chat_id: number; thread_id: number | null; course_ids: string[];
+  /** A heading line naming the course (shown when two rooms share one chat). */
+  title: string | null;
+  /** false: never use the lines that speak of «the Challenge» (e.g. CLAUDE STUDIO). */
+  challenge: boolean;
+};
+export type RenderOpts = { title?: string | null; challenge?: boolean };
+
+/** The rooms of the config. The old single-room shape (chat_id + course_ids) is the room "kuratorlar_6". */
+export function roomsFromConfig(cfg: Record<string, unknown>): Room[] {
+  const raw = Array.isArray(cfg.rooms) ? cfg.rooms as Record<string, unknown>[]
+    : [{ key: "kuratorlar_6", chat_id: cfg.chat_id, thread_id: cfg.thread_id, course_ids: cfg.course_ids, title: null, challenge: true }];
+  const out: Room[] = [];
+  for (const r of raw) {
+    const key = String(r?.key ?? "").trim();
+    const chat = Number(r?.chat_id);
+    const thread = Number(r?.thread_id);
+    out.push({
+      key, chat_id: Number.isSafeInteger(chat) ? chat : 0,
+      thread_id: Number.isSafeInteger(thread) && thread > 0 ? thread : null,
+      course_ids: Array.isArray(r?.course_ids) ? (r.course_ids as unknown[]).map(String) : [],
+      title: typeof r?.title === "string" && r.title.trim() ? r.title.trim() : null,
+      challenge: r?.challenge !== false,
+    });
+  }
+  return out;
+}
+
+function openersFor(pool: Opener[], opts: RenderOpts): Opener[] {
+  if (opts.challenge !== false) return pool;
+  const plain = pool.filter((o) => !/challenge/i.test(o.head + o.body));
+  return plain.length ? plain : pool;
+}
+const titleBlock = (opts: RenderOpts) => (opts.title ? [`📚 <b>${escCap(opts.title, 60)}</b>`] : []);
+
 const sum = (xs: GroupStat[], k: "graded" | "answered" | "pending" | "open") => xs.reduce((a, s) => a + (Number(s[k]) || 0), 0);
 
-export function renderMorning(stats: GroupStat[], nowMs: number): string {
+export function renderMorning(stats: GroupStat[], nowMs: number, opts: RenderOpts = {}): string {
   const day = tashkentDayNumber(nowMs);
   const dow = new Date(nowMs + TZ_MS).getUTCDay();
-  const o = pick(MORNING_OPENERS, day);
-  const blocks: string[] = [];
+  const o = pick(openersFor(MORNING_OPENERS, opts), day);
+  const blocks: string[] = [...titleBlock(opts)];
 
   // 1. the greeting — a bold line, the weekday line, a short paragraph
   blocks.push([`<b>${o.head}</b>`, ...(WEEKDAY_LINES[dow] ? [WEEKDAY_LINES[dow]] : []), "", o.body].join("\n"));
@@ -95,10 +134,10 @@ export function renderMorning(stats: GroupStat[], nowMs: number): string {
   return blocks.join("\n\n");
 }
 
-export function renderEvening(stats: GroupStat[], nowMs: number): string {
+export function renderEvening(stats: GroupStat[], nowMs: number, opts: RenderOpts = {}): string {
   const day = tashkentDayNumber(nowMs);
-  const o = pick(EVENING_OPENERS, day);
-  const blocks: string[] = [`<b>${o.head}</b>\n\n${o.body}`];
+  const o = pick(openersFor(EVENING_OPENERS, opts), day);
+  const blocks: string[] = [...titleBlock(opts), `<b>${o.head}</b>\n\n${o.body}`];
 
   // 1. per curator
   if (stats.length) {
@@ -141,40 +180,58 @@ export async function runOnce(io: Io, kind: Kind): Promise<{ status: string; [k:
   const { data: row } = await admin.from("platform_settings").select("value").eq("key", "teacher_room").maybeSingle();
   const cfg = (row?.value ?? {}) as Record<string, unknown>;
   if (String(cfg.enabled ?? "true").toLowerCase() === "false") return { status: "disabled" };
-  const chatId = Number(cfg.chat_id);
-  if (!Number.isSafeInteger(chatId) || chatId === 0) {
-    await logHealth(admin, "teacher_room_post_failed", { kind, error: "no chat_id" }, { source: "teacher-room" });
-    return { status: "no_chat" };
-  }
+  const rooms = roomsFromConfig(cfg);
   const day = tashkentDate(now);
-  const { data: claimed, error: claimErr } = await admin.rpc("teacher_room_claim", { _day: day, _kind: kind });
-  if (claimErr) throw new Error(`claim: ${String(claimErr.message ?? claimErr).slice(0, 200)}`);
-  if (claimed !== true) return { status: "already", day, kind };
-
   const from = kind === "morning" ? tashkentMidnight(now, -1) : tashkentMidnight(now, 0);
   const to = kind === "morning" ? tashkentMidnight(now, 0) : new Date(now);
-  const { data: s, error: statsErr } = await admin.rpc("teacher_room_stats", { _from: from.toISOString(), _to: to.toISOString() });
-  if (statsErr) {
-    await admin.from("teacher_room_posts").update({ error: `stats: ${String(statsErr.message ?? statsErr).slice(0, 200)}` })
-      .eq("day", day).eq("kind", kind);
-    await logHealth(admin, "teacher_room_post_failed", { kind, day, error: String(statsErr.message ?? statsErr).slice(0, 200) },
-      { source: "teacher-room" });
-    return { status: "stats_failed" };
+  const results: Array<{ room: string; status: string; groups?: number; error?: unknown }> = [];
+
+  for (const room of rooms) {
+    if (!room.key || room.chat_id === 0 || !room.course_ids.length) {
+      await logHealth(admin, "teacher_room_post_failed", { kind, room: room.key || null, error: "room has no key/chat_id/course_ids" },
+        { source: "teacher-room" });
+      results.push({ room: room.key, status: "no_chat" });
+      continue;
+    }
+    const mark = (q: any) => q.eq("day", day).eq("kind", kind).eq("room", room.key);
+    const { data: claimed, error: claimErr } = await admin.rpc("teacher_room_claim_room", { _day: day, _kind: kind, _room: room.key });
+    if (claimErr) {
+      await logHealth(admin, "teacher_room_post_failed", { kind, day, room: room.key, error: `claim: ${String(claimErr.message ?? claimErr).slice(0, 200)}` },
+        { source: "teacher-room" });
+      results.push({ room: room.key, status: "claim_failed" });
+      continue;
+    }
+    if (claimed !== true) { results.push({ room: room.key, status: "already" }); continue; }
+
+    const { data: s, error: statsErr } = await admin.rpc("teacher_room_stats_for", {
+      _from: from.toISOString(), _to: to.toISOString(), _course_ids: room.course_ids,
+    });
+    if (statsErr) {
+      await mark(admin.from("teacher_room_posts").update({ error: `stats: ${String(statsErr.message ?? statsErr).slice(0, 200)}` }));
+      await logHealth(admin, "teacher_room_post_failed", { kind, day, room: room.key, error: String(statsErr.message ?? statsErr).slice(0, 200) },
+        { source: "teacher-room" });
+      results.push({ room: room.key, status: "stats_failed" });
+      continue;
+    }
+    const stats = (Array.isArray(s) ? s : []) as GroupStat[];
+    const opts: RenderOpts = { title: room.title, challenge: room.challenge };
+    const text = kind === "morning" ? renderMorning(stats, now, opts) : renderEvening(stats, now, opts);
+    const r = await io.send("sendMessage", {
+      chat_id: room.chat_id, text, parse_mode: "HTML", disable_web_page_preview: true,
+      ...(room.thread_id ? { message_thread_id: room.thread_id } : {}),
+    });
+    if (!r.ok) {
+      await mark(admin.from("teacher_room_posts").update({ error: String(r.error ?? "send failed").slice(0, 300) }));
+      await logHealth(admin, "teacher_room_post_failed", { kind, day, room: room.key, error: r.error }, { source: "teacher-room" });
+      results.push({ room: room.key, status: "send_failed", error: r.error });
+      continue;
+    }
+    await mark(admin.from("teacher_room_posts")
+      .update({ message_id: Number(r.result?.message_id) || null, sent_at: new Date(now).toISOString(), error: null }));
+    results.push({ room: room.key, status: "ok", groups: stats.length });
   }
-  const stats = (Array.isArray(s) ? s : []) as GroupStat[];
-  const text = kind === "morning" ? renderMorning(stats, now) : renderEvening(stats, now);
-  const thread = Number(cfg.thread_id);
-  const r = await io.send("sendMessage", {
-    chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true,
-    ...(Number.isSafeInteger(thread) && thread > 0 ? { message_thread_id: thread } : {}),
-  });
-  if (!r.ok) {
-    await admin.from("teacher_room_posts").update({ error: String(r.error ?? "send failed").slice(0, 300) }).eq("day", day).eq("kind", kind);
-    await logHealth(admin, "teacher_room_post_failed", { kind, day, error: r.error }, { source: "teacher-room" });
-    return { status: "send_failed", error: r.error };
-  }
-  await admin.from("teacher_room_posts")
-    .update({ message_id: Number(r.result?.message_id) || null, sent_at: new Date(now).toISOString(), error: null })
-    .eq("day", day).eq("kind", kind);
-  return { status: "ok", day, kind, groups: stats.length };
+
+  const bad = results.filter((r) => !["ok", "already"].includes(r.status));
+  if (!rooms.length) return { status: "no_chat", day, kind };
+  return { status: bad.length ? (bad.length === results.length ? results[0].status : "partial") : (results.every((r) => r.status === "already") ? "already" : "ok"), day, kind, rooms: results };
 }
