@@ -30,6 +30,17 @@ Deno.serve(async (req) => {
   }
   try {
     const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    // POST = the verifier REPORTING its verdict (20261202182756). It failed silently for 24 days because its only
+    // alarm was GitHub email; hw_verifier_watchdog() now DMs the admins on a failed run or on no passing run for 30 h.
+    if (req.method === "POST") {
+      const b = await req.json().catch(() => ({})) as Record<string, unknown>;
+      const str = (v: unknown) => (typeof v === "string" ? v : null);
+      const { data: rep, error: repErr } = await admin.rpc("hw_verifier_report", {
+        _verdict: str(b.verdict), _run_id: str(b.run_id), _run_url: str(b.run_url), _detail: str(b.detail),
+      });
+      if (repErr) throw repErr;
+      return new Response(JSON.stringify(rep), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
     const { data, error } = await admin.rpc("hw_dm_health_stats");
     if (error) throw error;
     // Also surface recent genuine platform errors so the out-of-band verifier AND the ops agent

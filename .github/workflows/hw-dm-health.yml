@@ -6,6 +6,8 @@
 # asserts every morning (08:25 Tashkent, right after the quiet-hours flush + fallback window)
 # that the flush actually happened. Any failed assertion — or the endpoint being unreachable
 # at all — fails the run, and GitHub emails the repo owner about failed scheduled workflows.
+# Email alone went unread for 24 days (2026-11-09..12-02), so the last step also reports the verdict
+# to the DB, where hw_verifier_watchdog() turns a failed — or missing — run into an admin Telegram DM.
 name: HW teacher-DM morning health check
 
 on:
@@ -23,9 +25,18 @@ jobs:
           HW_HEALTH_SECRET: ${{ secrets.HW_HEALTH_SECRET }}
         run: |
           set -euo pipefail
-          resp=$(curl -sS --fail --max-time 30 \
+          # Keep the body on an error: from 2026-11-09 to 2026-12-02 this step only said "error: 500" while the body
+          # said "canceling statement due to statement timeout" (fixed by migration 20261202182756).
+          code=$(curl -sS --max-time 30 -o "$RUNNER_TEMP/health.json" -w '%{http_code}' \
             -H "x-health-secret: ${HW_HEALTH_SECRET}" \
-            "https://cdyidatkegxwhtuoqxly.supabase.co/functions/v1/hw-dm-health")
+            "https://cdyidatkegxwhtuoqxly.supabase.co/functions/v1/hw-dm-health") || code="unreachable"
+          if [ "$code" != "200" ]; then
+            body=$(head -c 400 "$RUNNER_TEMP/health.json" 2>/dev/null | tr '\n' ' ' || true)
+            echo "hw-dm-health endpoint HTTP ${code}: ${body}" >> "$RUNNER_TEMP/fail.txt"
+            echo "::error::hw-dm-health endpoint HTTP ${code}: ${body}"
+            exit 1
+          fi
+          resp=$(cat "$RUNNER_TEMP/health.json")
           echo "health: ${resp}"
           echo "HEALTH_JSON=${resp}" >> "$GITHUB_ENV"
 
@@ -41,11 +52,13 @@ jobs:
           stalest=$(jq -r '.stalest_capture_days // 0' <<<"$HEALTH_JSON")
 
           fail=0
+          # every failing assertion is also written to fail.txt, which the last step reports to the DB (-> Telegram)
+          err() { echo "::error::$1"; echo "$1" >> "$RUNNER_TEMP/fail.txt"; fail=1; }
           if [ "$unsent" != "0" ]; then
-            echo "::error::${unsent} teacher DM(s) still unsent >15 min past due — the flush did NOT complete"; fail=1
+            err "${unsent} teacher DM(s) still unsent >15 min past due — the flush did NOT complete"
           fi
           if [ "$drainer_age" -gt 300 ]; then
-            echo "::error::drainer cron has not succeeded for ${drainer_age}s (>5 min) — pg_cron/pg_net may be down"; fail=1
+            err "drainer cron has not succeeded for ${drainer_age}s (>5 min) — pg_cron/pg_net may be down"
           fi
           if [ "$errors" != "0" ]; then
             echo "::warning::${errors} real delivery error(s) in the last 24h — check homework_teacher_dm_queue.error"
@@ -59,7 +72,7 @@ jobs:
           # Small counts can be benign (deleted test accounts, already-graded reposts) — warn.
           # A burst means real capture loss — fail loudly.
           if [ "$uncaptured" -gt 3 ]; then
-            echo "::error::${uncaptured} homework media post(s) in the last 24h produced NO pipeline activity — likely capture loss (see webhook_inbox)"; fail=1
+            err "${uncaptured} homework media post(s) in the last 24h produced NO pipeline activity — likely capture loss (see webhook_inbox)"
           elif [ "$uncaptured" != "0" ]; then
             echo "::warning::${uncaptured} homework media post(s) with no pipeline activity in 24h — check webhook_inbox if unexpected"
           fi
@@ -92,7 +105,7 @@ jobs:
           stale_wd=$(jq -r '.stale_watchdogs // 0' <<<"$HEALTH_JSON")
           stale_names=$(jq -r '.stale_watchdog_names // ""' <<<"$HEALTH_JSON")
           if [ "$stale_wd" -gt 0 ]; then
-            echo "::error::${stale_wd} watchdog(s) have not run in >25h (${stale_names}) — pg_cron/pg_net or those functions may be dead; the in-Supabase alarms cannot report this themselves"; fail=1
+            err "${stale_wd} watchdog(s) have not run in >25h (${stale_names}) — pg_cron/pg_net or those functions may be dead; the in-Supabase alarms cannot report this themselves"
           fi
           # Reliability-hardening P0-2 (b): circular-alert breaker. A spike of non-recipient
           # (transient/content) telegram_send_failed means Telegram itself is failing — exactly when
@@ -100,7 +113,7 @@ jobs:
           # Baseline is ~0 (0 over the trailing 7d in prod): >20 fails the run, a handful warns.
           tg_broken=$(jq -r '.telegram_send_broken_24h // 0' <<<"$HEALTH_JSON")
           if [ "$tg_broken" -gt 20 ]; then
-            echo "::error::${tg_broken} non-recipient Telegram send failures in 24h — Telegram delivery may be broken (the in-app DM alarms travel over the same broken channel)"; fail=1
+            err "${tg_broken} non-recipient Telegram send failures in 24h — Telegram delivery may be broken (the in-app DM alarms travel over the same broken channel)"
           elif [ "$tg_broken" -gt 5 ]; then
             echo "::warning::${tg_broken} non-recipient Telegram send failures in 24h — above the ~0 baseline; watch for a delivery regression"
           fi
@@ -118,3 +131,34 @@ jobs:
           if [ "$(date -u +%Y%m%d)" -ge 20270930 ]; then
             echo "::warning::ops-merge-token (OPS_GITHUB_PAT) is over a year old — rotate it (see the comment on this step)"
           fi
+
+      - name: Report the verdict (failed run or no run -> admins' Telegram)
+        # This verifier failed EVERY day from 2026-11-09 to 2026-12-02 and nobody noticed: GitHub email was its only
+        # alarm. Every run now reports pass/fail back to the DB (POST, same secret); hw_verifier_watchdog() (pg_cron,
+        # hourly :27) DMs the admins on a failed run, and on NO passing run for 30 h — which also catches this workflow
+        # not running at all (disabled, GitHub outage, auto-disabled schedule). If Supabase itself is unreachable this
+        # POST fails too; then the run's failure email is the alarm, as before. Migration 20261202182756.
+        if: always()
+        env:
+          HW_HEALTH_SECRET: ${{ secrets.HW_HEALTH_SECRET }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          verdict=fail; [ "$JOB_STATUS" = "success" ] && verdict=pass
+          detail=""
+          if [ "$verdict" = "fail" ]; then
+            detail=$(head -c 1400 "$RUNNER_TEMP/fail.txt" 2>/dev/null || true)
+            [ -n "$detail" ] || detail="a step failed before recording a reason (job status: ${JOB_STATUS}) — see the run log"
+          fi
+          payload=$(jq -n --arg v "$verdict" --arg r "$RUN_ID" --arg u "$RUN_URL" --arg d "$detail" \
+            '{verdict: $v, run_id: $r, run_url: $u, detail: $d}')
+          if ! curl -sS --fail-with-body --max-time 30 -X POST \
+              -H "x-health-secret: ${HW_HEALTH_SECRET}" -H "Content-Type: application/json" \
+              --data "$payload" "https://cdyidatkegxwhtuoqxly.supabase.co/functions/v1/hw-dm-health"; then
+            echo "::error::could not report the verdict (${verdict}) to the DB — the Telegram alarm will come from the 30 h staleness check"
+            exit 1
+          fi
+          echo
+          echo "reported: ${verdict}"

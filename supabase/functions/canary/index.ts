@@ -53,7 +53,10 @@ Deno.serve(async (req) => {
 
   // 3) Cron health — any job failing in the last 90 min.
   try {
-    const { data } = await admin.rpc("recent_cron_failures");
+    // An RPC error is a failure, not a pass: recent_cron_failures() timed out on EVERY call from ~2026-11 to
+    // 2026-12-02 (full scan of cron.job_run_details, fixed in 20261202182756) and this leg reported "healthy".
+    const { data, error } = await admin.rpc("recent_cron_failures");
+    if (error) failures.push(`cron-failure check failed: ${error.message}`);
     const n = Array.isArray(data) ? data.length : (data ?? 0);
     if (n && Number(n) > 0) failures.push(`${n} cron job failure(s) in last 90m`);
   } catch (_) { /* rpc optional */ }
