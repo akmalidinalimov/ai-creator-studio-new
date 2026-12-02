@@ -56,6 +56,10 @@ import { langChooserKeyboard, parseProfAction, profileRows, profileWebCells, sho
 import { sendStudentWelcome } from "./student-welcome.ts";
 import { renderCourseWelcome } from "./course-welcome.ts";
 import {
+  type DueRow, handleJoinWithoutProfile, type Membership, onboardDecision, type OnboardOutcome, type ProbeOutcome,
+  recordStartRefused, runStartJoinReconcile, type TgUser,
+} from "./start-join.ts";
+import {
   bonusLocked, bonusRows, type BonusItem, kanalEntries, kanalMissing, kanalRows, LINKS_COPY, parseBonusCourses,
 } from "./links-menu.ts";
 import {
@@ -231,6 +235,10 @@ const T = {
     langSet: "Til o'zgartirildi ✅",
     noProfile: "Akkauntingiz topilmadi. Avval saytda ro'yxatdan o'tishingiz kerak.",
     nmNotMember: "Bu bot faqat AI Creators talabalari uchun.",
+    // appended to the DM refusal only (the group-button toast keeps nmNotMember alone): plain text, no link, no keyboard
+    nmNotMemberHint: "Agar guruhga endi qo'shilgan bo'lsangiz, bir necha daqiqadan keyin /start ni qayta bosing.",
+    // lead-in of the welcome a member gets when the BOT finds them (join / reconciler) after an earlier refusal
+    nmJoinedLeadIn: "✅ Guruhga qo'shilganingizni ko'rdik — endi botdan foydalanishingiz mumkin.",
     nmWaitForSales: "Siz guruhdasiz ✅\n\nHisobingiz hali ochilmagan. Administrator sizni ro'yxatga qo'shgandan keyin bot avtomatik ishga tushadi va darslaringiz ochiladi.\n\nIltimos, kutib turing — hech narsa qilish shart emas.",
     nmWelcome: (name: string) => `👋 <b>${name}</b>, xush kelibsiz! Akkountingiz yaratildi (sinov hisobi) — vazifalaringiz qabul qilinadi, ball va statistika yuritiladi. Darsliklar to'liq to'lovdan so'ng ochiladi. Quyidagi menyudan foydalaning 👇`,
     // The ladder welcome (onboarding "starter kit"): sent to a Challenge member whose modules are open
@@ -571,6 +579,8 @@ Bu uning yangi varianti bo'lsa — «🔄 Ha, qayta topshirish» ni bosing (eski
     langSet: "Язык изменён ✅",
     noProfile: "Аккаунт не найден. Сначала зарегистрируйтесь на сайте.",
     nmNotMember: "Этот бот только для студентов AI Creators.",
+    nmNotMemberHint: "Если вы только что вступили в группу, нажмите /start ещё раз через несколько минут.",
+    nmJoinedLeadIn: "✅ Видим, что вы вступили в группу — теперь можно пользоваться ботом.",
     nmWaitForSales: "Вы в группе ✅\n\nАккаунт пока не открыт. Как только администратор добавит вас в список, бот включится автоматически и уроки откроются.\n\nПожалуйста, подождите — ничего делать не нужно.",
     nmWelcome: (name: string) => `👋 <b>${name}</b>, добро пожаловать! Ваш аккаунт создан (пробный) — задания принимаются, баллы и статистика ведутся. Уроки откроются после полной оплаты. Пользуйтесь меню ниже 👇`,
     nmWelcomeChallenge: (name: string, open: number, course: string) =>
@@ -890,6 +900,8 @@ Bu uning yangi varianti bo'lsa — «🔄 Ha, qayta topshirish» ni bosing (eski
     langSet: "Language updated ✅",
     noProfile: "Account not found. Please sign up on the site first.",
     nmNotMember: "This bot is for AI Creators students only.",
+    nmNotMemberHint: "If you just joined the group, press /start again in a few minutes.",
+    nmJoinedLeadIn: "✅ We can see you joined the group, so you can use the bot now.",
     nmWaitForSales: "You're in the group ✅\n\nYour account isn't open yet. Once an administrator adds you to the list, the bot starts automatically and your lessons open.\n\nPlease wait — there is nothing you need to do.",
     nmWelcome: (name: string) => `👋 <b>${name}</b>, welcome! Your account has been created (trial) — homework is accepted, points and stats are tracked. Lessons unlock after full payment. Use the menu below 👇`,
     nmWelcomeChallenge: (name: string, open: number, course: string) =>
@@ -2469,6 +2481,87 @@ async function usernameLinkAllowed(admin: any, profile: any, tgId: number): Prom
   return true;
 }
 
+// Member without an account → a provisional (or ladder) account through the shared engine, then the same welcome a
+// /start member gets. ONE implementation for every path that finds such a member (start-join.ts): the DM /start reply
+// (sendUnregisteredReply), a chat_member JOIN of someone the bot refused earlier, and the 15-min start-join reconciler.
+// Honors the in-topic auto-register kill-switch flag; staff never become students (U4).
+// `leadIn` (join / reconciler) tells someone who did not just write to the bot why it is writing to them.
+// Returns "onboarded" (welcome sent), "staff", or "guest" — a member the bot gave no account to (flag off, no group,
+// engine refused). Nothing is sent for staff or guests here: the callers send the guest sentence (sendGuestWaiting).
+async function onboardMemberWithoutAccount(
+  admin: any,
+  chatId: number,
+  from: { id: number; username?: string; first_name?: string; last_name?: string; language_code?: string },
+  membership: MembershipResult,
+  locale: Locale,
+  source: AutoRegisterSource,
+  leadIn?: string,
+): Promise<OnboardOutcome> {
+  const t = T[locale] as any;
+  const cfg = await getHomeworkCaptureConfig(admin);
+  const decision = onboardDecision(membership, cfg.autoRegister);
+  if (decision === "staff") return { status: "staff", delivered: false };
+  if (decision !== "register" || !membership.group) return { status: "guest", delivered: false };
+  const reg = await registerProvisionalViaEngine(admin, from as any, membership.group, source);
+  if (!reg) return { status: "guest", delivered: false };   // the engine's refusal is already recorded
+  const prof = await findProfileByTelegramId(admin, from.id);
+  if (!prof) {
+    // Engine matched a profile it did not link (see autoRegisterProvisionalPoster): the member falls through to the
+    // guest reply. Graceful for them, but it must not be silent for us.
+    await recordAutoRegisterFailed(admin, "profile_not_linked", from as any, membership.group, source, {
+      engine_status: reg.status ?? null, matched_user_id: reg.userId ?? null,
+    });
+    return { status: "guest", delivered: false };
+  }
+  await admin.from("bot_conversation_state").delete().eq("telegram_id", from.id).eq("state", "nm_cache");
+  const name = clip(from.first_name || from.username || "do'st", 40);
+  // Engine may MATCH an existing account instead of creating one — never tell a paid
+  // student their account "was created (trial)" (review finding). A LADDER account (its
+  // modules are open by tier) gets the onboarding starter kit instead, because nmWelcome's
+  // "lessons unlock after full payment" is simply untrue for them.
+  // A ladder account gets ITS course's welcome: the admin's text (courses.bot_welcome, course-welcome.ts) when
+  // set, else the built-in one with the course's own title.
+  let text: string = t.kbHint;
+  if (reg.created && reg.moduleLimit) {
+    let course: { title?: string | null; bot_welcome?: string | null } | null = null;
+    try {
+      const { data } = await admin.from("courses").select("title, bot_welcome").eq("id", membership.group.course_id).maybeSingle();
+      course = data ?? null;
+    } catch (_e) { /* the built-in text below */ }
+    text = renderCourseWelcome(course?.bot_welcome, name, reg.moduleLimit)
+      ?? t.nmWelcomeChallenge(csvEscapeHtml(name), reg.moduleLimit, csvEscapeHtml(course?.title || "AI CREATORS"));
+  } else if (reg.created) {
+    text = t.nmWelcome(csvEscapeHtml(name));
+  }
+  if (leadIn) text = `${leadIn}\n\n${text}`;
+  // through the shared sender: a welcome that did not arrive is DB-visible (telegram_send_failed, purpose onboard_<source>)
+  const outcome = await sendTelegram(BOT_TOKEN, "sendMessage", {
+    chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true,
+    reply_markup: replyKeyboardFor(chatId, locale, "student"),
+  }, { admin, purpose: `onboard_${source}`, recipientId: from.id });
+  return { status: "onboarded", delivered: outcome.ok, userId: prof.id ?? reg.userId ?? null };
+}
+
+// Member, but the bot did not give them an account (the flag is off, they are staff, or the engine
+// refused). The owner's rule (2026-10-01): ONLY sales grants access — through the /intake form or the
+// admin panel — so a member waiting for that is a GUEST. They get one plain sentence and nothing else:
+// no keyboard, no buttons, and no self-serve enrollment link that would bypass sales.
+// The wait is DB-visible so sales can see who to add: admin_actions 'onboarding_guest_waiting',
+// one row per member per Tashkent day, carrying their username, first name and group.
+async function sendGuestWaiting(
+  admin: any,
+  chatId: number,
+  from: { id: number; username?: string; first_name?: string },
+  membership: MembershipResult,
+  locale: Locale,
+): Promise<boolean> {
+  await recordGuestWaitingForSales(admin, from as any, membership.group, { staff: membership.staff });
+  const outcome = await sendTelegram(BOT_TOKEN, "sendMessage", {
+    chat_id: chatId, text: (T[locale] as any).nmWaitForSales, parse_mode: "HTML", disable_web_page_preview: true,
+  }, { admin, purpose: "onboarding_guest_waiting", recipientId: from.id });
+  return outcome.ok;
+}
+
 async function sendUnregisteredReply(
   admin: any,
   chatId: number,
@@ -2497,61 +2590,18 @@ async function sendUnregisteredReply(
   }
 
   if (!membership.member) {
-    // NOT a member of any active-course group: plain message, NO keyboard/button/link.
-    await sendMessage(chatId, t.nmNotMember);
+    // NOT a member of any active-course group: plain text, NO keyboard/button/link (the security gate). The hint tells
+    // someone who is about to join to come back. The refusal is DB-visible (one row per person per day): the
+    // start-join reconciler and its watchdog find a refused person who joins later (start-join.ts).
+    if (chatId === tgId) await recordStartRefused(admin, tgId);   // a private chat only: the bot may DM them later
+    await sendMessage(chatId, `${t.nmNotMember} ${t.nmNotMemberHint}`);
     return;
   }
 
-  // Member without an account → onboard as provisional through the shared engine,
-  // honoring the same kill-switch flag as in-topic auto-register. Staff never become students.
-  if (!membership.staff && membership.group && from?.id) {
-    const cfg = await getHomeworkCaptureConfig(admin);
-    if (cfg.autoRegister) {
-      const reg = await registerProvisionalViaEngine(admin, from as any, membership.group, "dm_start_member");
-      if (reg) {
-        const prof = await findProfileByTelegramId(admin, from.id);
-        if (prof) {
-          await admin.from("bot_conversation_state").delete().eq("telegram_id", from.id).eq("state", "nm_cache");
-          const name = clip(from.first_name || from.username || "do'st", 40);
-          // Engine may MATCH an existing account instead of creating one — never tell a paid
-          // student their account "was created (trial)" (review finding). A LADDER account (its
-          // modules are open by tier) gets the onboarding starter kit instead, because nmWelcome's
-          // "lessons unlock after full payment" is simply untrue for them.
-          // A ladder account gets ITS course's welcome: the admin's text (courses.bot_welcome, course-welcome.ts) when
-          // set, else the built-in one with the course's own title.
-          let text: string = t.kbHint;
-          if (reg.created && reg.moduleLimit) {
-            let course: { title?: string | null; bot_welcome?: string | null } | null = null;
-            try {
-              const { data } = await admin.from("courses").select("title, bot_welcome").eq("id", membership.group.course_id).maybeSingle();
-              course = data ?? null;
-            } catch (_e) { /* the built-in text below */ }
-            text = renderCourseWelcome(course?.bot_welcome, name, reg.moduleLimit)
-              ?? t.nmWelcomeChallenge(csvEscapeHtml(name), reg.moduleLimit, csvEscapeHtml(course?.title || "AI CREATORS"));
-          } else if (reg.created) {
-            text = t.nmWelcome(csvEscapeHtml(name));
-          }
-          await sendWithKeyboard(chatId, text, locale, false, "student");
-          return;
-        }
-        // Engine matched a profile it did not link (see autoRegisterProvisionalPoster): the member falls
-        // through to the enrollment form below. Graceful for them, but it must not be silent for us.
-        await recordAutoRegisterFailed(admin, "profile_not_linked", from as any, membership.group, "dm_start_member", {
-          engine_status: reg.status ?? null, matched_user_id: reg.userId ?? null,
-        });
-      }
-    }
-  }
-
-  // Member, but the bot did not give them an account (the flag is off, they are staff, or the engine
-  // refused). The owner's rule (2026-10-01): ONLY sales grants access — through the /intake form or the
-  // admin panel — so a member waiting for that is a GUEST. They get one plain sentence and nothing else:
-  // no keyboard, no buttons, and no self-serve enrollment link that would bypass sales.
-  // The wait is DB-visible so sales can see who to add: admin_actions 'onboarding_guest_waiting',
-  // one row per member per Tashkent day, carrying their username, first name and group.
-  if (membership.member && from?.id) {
-    await recordGuestWaitingForSales(admin, from as any, membership.group, { staff: membership.staff });
-    await sendMessage(chatId, t.nmWaitForSales);
+  if (from?.id) {
+    const res = await onboardMemberWithoutAccount(admin, chatId, from, membership, locale, "dm_start_member");
+    if (res.status === "onboarded") return;
+    await sendGuestWaiting(admin, chatId, from, membership, locale);
     return;
   }
 
@@ -2559,6 +2609,110 @@ async function sendUnregisteredReply(
   const enroll = await getEnrollmentSettings(admin, locale);
   await sendMessage(chatId, enroll.message, {
     inline_keyboard: [[{ text: enroll.buttonLabel, url: enroll.formUrl }]],
+  });
+}
+
+// Start-join, instant leg (start-join.ts handleJoinWithoutProfile): a chat_member JOIN. Only for someone WITHOUT a
+// profile (checked first — a registered user is never probed); staff statuses are skipped; only someone who pressed
+// Start before (so the bot may DM them) is probed and onboarded. Never throws: the join handler's other work must not
+// depend on it.
+async function onStartJoin(admin: any, user: any, status: string) {
+  try {
+    const tg = Number(user?.id);
+    if (!Number.isSafeInteger(tg) || tg <= 0 || user?.is_bot) return;
+    const res = await handleJoinWithoutProfile(startJoinCoreDeps(admin), user as TgUser, status);
+    if (res !== "has_profile" && res !== "never_started" && res !== "staff_join") {
+      console.log("start-join:join", JSON.stringify({ tg, res }));
+    }
+  } catch (e) {
+    await logHealth(admin, "start_join_failed", { leg: "join", error: redactSecrets(e).slice(0, 200) },
+      { source: "telegram-bot-webhook" });
+  }
+}
+
+// The I/O both start-join legs share. probe = resolveMembershipGroup, uncached (a join or a re-probe must see the
+// current answer); onboard = the shared engine above with the lead-in; a member the bot gives no account to gets the
+// guest sentence, staff get nothing (recorded only).
+function startJoinCoreDeps(admin: any) {
+  const onboard = async (user: TgUser, m: Membership): Promise<OnboardOutcome> => {
+    const locale = normLocale(user.language_code);
+    const membership = m as MembershipResult;
+    const res = await onboardMemberWithoutAccount(admin, user.id, user, membership, locale,
+      "start_join", (T[locale] as any).nmJoinedLeadIn);
+    if (res.status === "guest") {
+      return { status: "guest", delivered: await sendGuestWaiting(admin, user.id, user, membership, locale) };
+    }
+    return res;
+  };
+  return {
+    hasProfile: async (tg: number) => !!(await findProfileByTelegramId(admin, tg)),
+    clearNegativeCache: async (tg: number) => {
+      await admin.from("bot_conversation_state").delete()
+        .eq("telegram_id", tg).eq("state", "nm_cache").eq("context->>member", "false");
+    },
+    // ONLY a private update from them proves they pressed Start (every update is persisted to webhook_inbox). An nm_cache
+    // row does not: the username-link gate writes one for group posters who never opened the bot.
+    hasStartedBot: async (tg: number) => {
+      const { data: inbox } = await admin.from("webhook_inbox").select("id")
+        .eq("from_user_id", tg).eq("chat_type", "private").limit(1);
+      return Array.isArray(inbox) && inbox.length > 0;
+    },
+    probe: (tg: number) => resolveMembershipGroup(admin, tg) as Promise<Membership>,
+    onboard,
+    record: async (tg: number, outcome: ProbeOutcome, detail: Record<string, unknown>) => {
+      await recordStartJoinProbe(admin, tg, null, outcome, detail);
+    },
+  };
+}
+
+// One row per person in bot_start_join_probes (atomic SQL: attempts, outcome, join/member/onboarded times). A failed
+// write is DB-visible — the watchdog reads this table.
+async function recordStartJoinProbe(
+  admin: any, tg: number, sigAt: string | null, outcome: ProbeOutcome, detail: Record<string, unknown>,
+) {
+  try {
+    const { error } = await admin.rpc("bot_start_join_record", {
+      _telegram_id: tg, _sig_at: sigAt, _outcome: outcome, _via: String(detail.via ?? "join"), _detail: detail,
+    });
+    if (error) {
+      await logHealth(admin, "start_join_failed", { leg: "record", telegram_id: tg, error: String(error.message ?? error).slice(0, 200) },
+        { source: "telegram-bot-webhook" });
+    }
+  } catch (e) {
+    await logHealth(admin, "start_join_failed", { leg: "record", telegram_id: tg, error: redactSecrets(e).slice(0, 200) },
+      { source: "telegram-bot-webhook" });
+  }
+}
+
+// Start-join, reconciler leg (start-join.ts runStartJoinReconcile): cron 'bot-start-join-reconcile' every 15 min,
+// independent of join updates. Kill-switch: platform_settings.start_join_reconcile {"enabled": false}; "batch" and
+// "max_attempts" are tunable there too. Every run writes the 'start_join_reconcile' heartbeat the watchdog checks.
+async function runStartJoinReconcileTick(admin: any): Promise<Record<string, unknown>> {
+  let cfg: Record<string, unknown> = {};
+  try {
+    const { data } = await admin.from("platform_settings").select("value").eq("key", "start_join_reconcile").maybeSingle();
+    cfg = (data?.value ?? {}) as Record<string, unknown>;
+  } catch (_e) { /* defaults */ }
+  if (cfg.enabled === false) {
+    await logHealth(admin, "start_join_reconcile", { status: "disabled" }, { source: "telegram-bot-webhook" });
+    return { status: "disabled" };
+  }
+  const core = startJoinCoreDeps(admin);
+  return await runStartJoinReconcile({
+    due: async (limit, maxAttempts) => {
+      const { data, error } = await admin.rpc("bot_start_join_due", { _limit: limit, _max_attempts: maxAttempts });
+      if (error) throw new Error(`bot_start_join_due: ${String(error.message ?? error).slice(0, 200)}`);
+      return (data ?? []) as DueRow[];
+    },
+    hasProfile: core.hasProfile,
+    probe: core.probe,
+    onboard: core.onboard,
+    record: (tg, sigAt, outcome, detail) => recordStartJoinProbe(admin, tg, sigAt, outcome, detail),
+    heartbeat: async (summary) => { await logHealth(admin, "start_join_reconcile", summary, { source: "telegram-bot-webhook" }); },
+    now: () => Date.now(),
+  }, {
+    batch: Number(cfg.batch) || undefined,
+    maxAttempts: Number(cfg.max_attempts) || undefined,
   });
 }
 
@@ -9577,6 +9731,18 @@ Deno.serve(async (req) => {
       scheduleMenuSweepTick(adminC, { base: MINIAPP_BASE });
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
+    if (body?.action === "start_join_reconcile") {
+      // cron 'bot-start-join-reconcile' (every 15 min): re-probe refused / never-onboarded /start senders (start-join.ts)
+      const adminC = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+      try {
+        const report = await runStartJoinReconcileTick(adminC);
+        return new Response(JSON.stringify(report), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      } catch (e) {
+        await logHealth(adminC, "start_join_failed", { leg: "reconcile", error: redactSecrets(e).slice(0, 300) },
+          { source: "telegram-bot-webhook" });
+        return new Response(JSON.stringify({ status: "crashed" }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+    }
     if (body?.action === "menu_button_sweep") {
       // On demand: one tick now ({"restart": true} starts a fresh pass). Same bounds as the minute tick.
       const adminC = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -9689,6 +9855,10 @@ Deno.serve(async (req) => {
               { source: "telegram-bot-webhook" });
           }
         }
+        // Start-join (2026-12-02): someone the bot refused before they joined ("Bu bot faqat AI Creators talabalari
+        // uchun.") is onboarded the moment they join. ONLY for a joiner WITHOUT a profile who pressed Start before;
+        // a registered user is never probed (start-join.ts). The reconciler covers a missed join update.
+        if (joined) await onStartJoin(admin, cm.new_chat_member.user, String(st));
       }
       return new Response("ok", { status: 200, headers: corsHeaders });
     }
