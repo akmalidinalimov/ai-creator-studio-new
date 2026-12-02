@@ -32,8 +32,9 @@
 --     It never raises into the student's progress write: a failure is caught and recorded as admin_actions
 --     'module_auto_unlock_failed'.
 --   * reconcile_module_unlocks(), hourly at :51, re-derives every opted-in enrollment from lesson_progress with the
---     SAME engine. A fix it had to make means the instant path missed it (e.g. two lessons of one module completed
---     in concurrent transactions): it records 'module_unlock_reconciled' and DMs up to 3 admins. State in
+--     SAME engine. Every fix is recorded ('module_unlock_reconciled'); a fix can be legitimate (a lesson published or
+--     unpublished later, the flag or the limit changed), so only a run that fixed 3+ enrollments DMs up to 3 admins
+--     (then the instant path is likely missing completions). State in
 --     app_settings.module_unlock_reconcile_state.
 --   * Every unlock is one admin_actions 'module_auto_unlocked' row (user, course, module, source, dm outcome).
 --
@@ -41,11 +42,20 @@
 --   Reuses the broadcast pipeline: one broadcasts row per opened MODULE (created on the first unlock, found again
 --   through module_unlock_broadcasts), one broadcast_deliveries row per student. The broadcast-drainer (every
 --   minute) sends it, defers quiet hours (22–08 Tashkent) to 08:00, records every outcome, and broadcast_watchdog
---   alerts on stuck deliveries. Skipped (and recorded in the unlock row's dm field): the broadcast kill-switch is
---   off ('kill_switch'), the student never pressed Start ('no_start'), an inactive/archived account ('inactive').
+--   alerts on stuck deliveries. Texts in uz / ru / en (the drainer picks the student's language). Skipped (and
+--   recorded in the unlock row's dm field): the broadcast kill-switch is off ('kill_switch'), a staff account —
+--   admin / superadmin / teacher, incl. a teacher who is also a student — ('staff'; the unlock itself still happens),
+--   the student never pressed Start ('no_start'), an inactive/archived account ('inactive').
+--   ONE DM PER RUN: when one run opens several modules (a chain, the backfill, the reconciler), every module gets its
+--   own module_auto_unlocked row, but only the LAST non-always-open module opened is DM'd; the others are recorded
+--   as dm 'superseded'.
 --
--- KILL-SWITCH: course_tiers.auto_unlock_next = false for the tier (Admin → Kurslar → Tariflar checkbox). Modules
--- already earned stay open; nothing new opens.
+-- KILL-SWITCH: course_tiers.auto_unlock_next = false for the tier (Admin → Kurslar → Tariflar checkbox). Nothing new
+-- opens. EARNED MODULES ARE HONOURED REGARDLESS OF THE FLAG (owner design: switching off never re-locks a student):
+-- every reader uses effective_module_limit(), which does not look at the flag. unlocked_through is a cache of what
+-- lesson_progress already proves: if an enrollment is deleted and re-inserted (sync_group_enrollment, an admin
+-- re-placement), the column starts NULL again and the next completion or the hourly reconciler re-derives it from
+-- lesson_progress — while the flag is on. With the flag off, a re-inserted enrollment falls back to the tier limit.
 --
 -- HEALS HISTORY: the backfill below runs the engine once for every opted-in enrollment (source 'backfill').
 
@@ -160,10 +170,16 @@ declare
   _p record;
   _bid uuid;
   _title text;
+  _esc text;
   _body text;
+  _ru text;
+  _en text;
 begin
   if coalesce((select (value->>'enabled')::boolean from public.platform_settings where key = 'broadcast'), false) is not true then
     return 'kill_switch';
+  end if;
+  if exists (select 1 from public.user_roles r where r.user_id = _user and r.role in ('admin', 'superadmin', 'teacher')) then
+    return 'staff';   -- staff (incl. a teacher who is also a student) get no student DM; the unlock still happens
   end if;
   select p.telegram_id, p.telegram_write_access_at, p.status::text as status, p.archived_at into _p
     from public.profiles p where p.id = _user;
@@ -177,14 +193,22 @@ begin
   select broadcast_id into _bid from public.module_unlock_broadcasts where module_id = _module;
   if _bid is null then
     select title into _title from public.modules where id = _module;
+    _esc := replace(replace(replace(coalesce(_title, ''), '&', '&amp;'), '<', '&lt;'), '>', '&gt;');
     _body := '🔓 <b>Yangi modul ochildi!</b>' || E'\n\n'
-          || 'Oldingi modul darslarini to‘liq ko‘rib chiqdingiz — zo‘r! 👏' || E'\n\n'
-          || 'Endi «<b>' || replace(replace(replace(coalesce(_title, ''), '&', '&amp;'), '<', '&lt;'), '>', '&gt;')
-          || '</b>» moduli sizga ochiq.' || E'\n\n'
+          || 'Oldingi modul darslarini to''liq ko''rib chiqdingiz — zo''r! 👏' || E'\n\n'
+          || 'Endi «<b>' || _esc || '</b>» moduli sizga ochiq.' || E'\n\n'
           || 'Pastdagi tugmani bosing va davom eting 🚀';
+    _ru := '🔓 <b>Открыт новый модуль!</b>' || E'\n\n'
+          || 'Вы досмотрели все уроки предыдущего модуля — отлично! 👏' || E'\n\n'
+          || 'Теперь вам открыт модуль «<b>' || _esc || '</b>».' || E'\n\n'
+          || 'Нажмите кнопку ниже и продолжайте 🚀';
+    _en := '🔓 <b>A new module is open!</b>' || E'\n\n'
+          || 'You watched every lesson of the previous module — great job! 👏' || E'\n\n'
+          || 'The module «<b>' || _esc || '</b>» is now open to you.' || E'\n\n'
+          || 'Tap the button below and keep going 🚀';
     insert into public.broadcasts (course_id, created_by, image_path, body_uz, body_ru, body_en,
                                    button_label, button_url, mode, status, started_at, total)
-    values (_course, null, null, _body, null, null,
+    values (_course, null, null, _body, _ru, _en,
             '▶️ Darslarni ochish', 'https://aicreator.academy/lessons?course=' || _course::text,
             'all', 'sending', now(), 0)
     returning id into _bid;
@@ -232,6 +256,9 @@ declare
   _done int;
   _opened int := 0;
   _dm text;
+  _steps jsonb := '[]'::jsonb;   -- every module opened in this run: {module, through, front}
+  _target uuid;                  -- the one module that is DM'd: the LAST non-always-open module opened
+  _s jsonb;
 begin
   -- a tier that did not opt in returns before taking any lock
   if not exists (select 1 from public.enrollments e join public.course_tiers ct on ct.id = e.tier_id
@@ -243,7 +270,7 @@ begin
   select e.id, e.unlocked_through, ct.module_limit, ct.auto_unlock_next into _e
     from public.enrollments e join public.course_tiers ct on ct.id = e.tier_id
    where e.user_id = _user and e.course_id = _course
-   for update of e;
+   for no key update of e;
   if not found or not _e.auto_unlock_next or _e.module_limit is null then
     return 0;
   end if;
@@ -265,19 +292,29 @@ begin
     update public.enrollments set unlocked_through = _eff
      where id = _e.id and coalesce(unlocked_through, 0) < _eff;
     _opened := _opened + 1;
-
-    _dm := null;
+    _steps := _steps || jsonb_build_object('module', _next, 'through', _eff, 'front', _front);
     if not exists (select 1 from public.modules where id = _next and always_open) then   -- an always-open one was open already
-      begin
-        _dm := public.queue_module_unlock_dm(_user, _course, _next);
-      exception when others then
-        _dm := 'failed: ' || left(sqlerrm, 200);
-      end;
+      _target := _next;
     end if;
+  end loop;
+
+  if _opened = 0 then return 0; end if;
+  -- one DM per run, for the last module that was really closed before
+  if _target is not null then
+    begin
+      _dm := public.queue_module_unlock_dm(_user, _course, _target);
+    exception when others then
+      _dm := 'failed: ' || left(sqlerrm, 200);
+    end;
+  end if;
+  for _s in select * from jsonb_array_elements(_steps) loop
     insert into public.admin_actions (actor_user_id, action, target_user_id, details)
     values (null, 'module_auto_unlocked', _user, jsonb_build_object(
-      'course_id', _course, 'module_id', _next, 'unlocked_through', _eff, 'completed_module_id', _front,
-      'source', _source, 'dm', coalesce(_dm, 'always_open')));
+      'course_id', _course, 'module_id', _s->>'module', 'unlocked_through', (_s->>'through')::int,
+      'completed_module_id', _s->>'front', 'source', _source,
+      'dm', case when (_s->>'module')::uuid = _target then _dm
+                 when exists (select 1 from public.modules where id = (_s->>'module')::uuid and always_open) then 'always_open'
+                 else 'superseded' end));
   end loop;
   return _opened;
 end
@@ -296,18 +333,19 @@ declare
 begin
   if NEW.completed_at is null then return NEW; end if;
   if TG_OP = 'UPDATE' and OLD.completed_at is not null then return NEW; end if;
-  select m.course_id into _course from public.lessons l join public.modules m on m.id = l.module_id where l.id = NEW.lesson_id;
-  if _course is null then return NEW; end if;
-  -- cheap exit for every course that does not opt in
-  if not exists (select 1 from public.enrollments e join public.course_tiers ct on ct.id = e.tier_id
-                  where e.user_id = NEW.user_id and e.course_id = _course
-                    and ct.auto_unlock_next and ct.module_limit is not null) then
-    return NEW;
-  end if;
+  -- EVERYTHING below runs in one sub-block: nothing (the course lookup, the opt-in check, the engine) may abort the
+  -- student's lesson_progress write. A failure is recorded; the hourly reconciler retries.
   begin
+    select m.course_id into _course from public.lessons l join public.modules m on m.id = l.module_id where l.id = NEW.lesson_id;
+    if _course is null then return NEW; end if;
+    -- cheap exit for every course that does not opt in
+    if not exists (select 1 from public.enrollments e join public.course_tiers ct on ct.id = e.tier_id
+                    where e.user_id = NEW.user_id and e.course_id = _course
+                      and ct.auto_unlock_next and ct.module_limit is not null) then
+      return NEW;
+    end if;
     perform public.module_auto_unlock(NEW.user_id, _course, 'trigger');
   exception when others then
-    -- never break the student's progress write; the reconciler retries within the hour
     begin
       insert into public.admin_actions (actor_user_id, action, target_user_id, details)
       values (null, 'module_auto_unlock_failed', NEW.user_id, jsonb_build_object(
@@ -367,7 +405,9 @@ begin
   if _fixed > 0 then
     insert into public.admin_actions (actor_user_id, action, details)
     values (null, 'module_unlock_reconciled', jsonb_build_object('fixed', _fixed, 'checked', _checked));
-    _alert := true;   -- every fix is a miss of the instant path
+    -- a single fix can be legitimate (a lesson published or unpublished later, the flag or the limit changed), so
+    -- fixes are always logged but only 3+ in one run page the admins
+    if _fixed >= 3 then _alert := true; end if;
   end if;
   if _errors > 0 and coalesce(_prev->>'errors_alerted_for', '') <> _today then
     _alert := true;   -- errors alert once a day
@@ -375,7 +415,8 @@ begin
 
   if _alert then
     _msg := '⚠️ Modul avto-ochilishi: '
-         || case when _fixed > 0 then _fixed || ' ta talabaga keyingi modul soatlik tekshiruvda ochildi (trigger o‘tkazib yuborgan). ' else '' end
+         || case when _fixed > 0 then _fixed || ' ta talabaga keyingi modul soatlik tekshiruvda ochildi (3 tadan ko''p: '
+                 || 'trigger o''tkazib yuborgan bo''lishi mumkin; 1-2 tasi odatiy — dars keyin e''lon qilingan yoki tarif o''zgargan). ' else '' end
          || case when _errors > 0 then _errors || ' ta xato: ' || coalesce(_last_error, '') || '. ' else '' end
          || E'\n\nTekshirish: admin_actions (module_auto_unlock_failed / module_unlock_reconciled).';
     select value->>'bot_token' into _tok from public.platform_settings where key = 'telegram';
@@ -525,6 +566,6 @@ begin
 
   insert into public.admin_actions (actor_user_id, action, details)
   values (null, 'module_auto_unlock_installed', jsonb_build_object(
-    'migration', '20261202175500', 'tier_id', _tier, 'selftest', _selftest, 'backfill_students', _healed));
+    'migration', '20261202180700', 'tier_id', _tier, 'selftest', _selftest, 'backfill_students', _healed));
   raise notice 'module auto-unlock: selftest %, backfill opened a module for % student(s)', _selftest, _healed;
 end $$;

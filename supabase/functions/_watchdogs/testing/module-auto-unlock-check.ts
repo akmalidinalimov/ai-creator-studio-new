@@ -1,8 +1,8 @@
-// PGlite end-to-end check of 20261202175500_module_auto_unlock.sql against the LIVE bodies of the six functions it
+// PGlite end-to-end check of 20261202180700_module_auto_unlock.sql against the LIVE bodies of the six functions it
 // rewrites (2026-12-02, md5-asserted below). Not a *.test.ts on purpose (CI's `deno test supabase/functions/` must not
 // fetch PGlite). Why: nothing in CI executes migration SQL (20261201051245 passed review + CI and failed on apply).
 //   deno run -A --node-modules-dir=none supabase/functions/_watchdogs/testing/module-auto-unlock-check.ts \
-//     supabase/migrations/20261202175500_module_auto_unlock.sql
+//     supabase/migrations/20261202180700_module_auto_unlock.sql
 import { PGlite } from "npm:@electric-sql/pglite@0.5.8";
 
 const here = (p: string) => new URL(p, import.meta.url);
@@ -37,7 +37,7 @@ const PM1 = "00000000-0000-0000-0000-000000000801", PM2 = "00000000-0000-0000-00
 const PL1 = "00000000-0000-0000-0000-000000000811";
 const UM2 = "00000000-0000-0000-0000-000000000902";
 const U = (n: number) => `00000000-0000-0000-0000-0000000005${String(n).padStart(2, "0")}`;
-const [A, B, Cp, D, E, F, G, Uu, ADM] = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(U);
+const [A, B, Cp, D, E, F, G, Uu, ADM, H, I, J, S] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(U);
 await db.exec(`
   insert into courses values ('${C7}', 'AI CREATORS CHALLENGE 7.0', true), ('${CP}', 'PAID', true), ('${CU}', 'UNLIM', true);
   insert into course_tiers (id, course_id, name, module_limit) values ('${T7}', '${C7}', 'AC CHALLENGE 7.0', 1),
@@ -52,12 +52,14 @@ await db.exec(`
     ('${PL1}', '${PM1}', true);
   insert into profiles (id, telegram_id, telegram_write_access_at) values
     ('${A}', 111, now()), ('${B}', 222, null), ('${Cp}', 333, now()), ('${D}', 444, now()), ('${E}', 555, now()),
-    ('${F}', 666, now()), ('${G}', 777, now()), ('${Uu}', 888, now()), ('${ADM}', 999, now());
+    ('${F}', 666, now()), ('${G}', 777, now()), ('${Uu}', 888, now()), ('${ADM}', 999, now()),
+    ('${H}', 1010, now()), ('${I}', 1111, now()), ('${J}', 1212, now()), ('${S}', 1313, now());
   insert into user_roles (user_id, role) select id, 'student' from profiles where id <> '${ADM}';
-  insert into user_roles (user_id, role) values ('${ADM}', 'admin');
+  insert into user_roles (user_id, role) values ('${ADM}', 'admin'), ('${S}', 'teacher');
   insert into enrollments (user_id, course_id, tier_id) values
     ('${A}', '${C7}', '${T7}'), ('${B}', '${C7}', '${T7}'), ('${D}', '${C7}', '${T7}'), ('${E}', '${C7}', '${T7}'),
-    ('${F}', '${C7}', '${T7}'), ('${G}', '${C7}', '${T7}'), ('${Cp}', '${CP}', '${TP}'), ('${Uu}', '${CU}', '${TU}');
+    ('${F}', '${C7}', '${T7}'), ('${G}', '${C7}', '${T7}'), ('${Cp}', '${CP}', '${TP}'), ('${Uu}', '${CU}', '${TU}'),
+    ('${H}', '${C7}', '${T7}'), ('${I}', '${C7}', '${T7}'), ('${J}', '${C7}', '${T7}'), ('${S}', '${C7}', '${T7}');
   insert into platform_settings (key, value) values ('broadcast', '{"enabled": true}'), ('telegram', '{"bot_token": "TKN"}');
   -- history before the migration: A watched all of module 1 (the unpublished L13 does not count); D "completed"
   -- module 2 while it was still locked (students may write their own rows); Cp finished the paid course's module 1
@@ -86,11 +88,16 @@ const acc = async (u: string, m: string) => (await one(`select has_module_access
 ok(await ut(A) === 2, "A: finished module 1 → unlocked_through 2");
 ok(await acc(A, M(2)) === true && await acc(A, M(3)) === false, "A: module 2 open, module 3 still closed");
 ok((await one(`select is_module_tier_locked('${A}', '${M(2)}') l`)).l === false, "is_module_tier_locked agrees");
-const dmA = await one(`select b.body_uz, b.button_url, b.total, d.telegram_id, d.status from broadcast_deliveries d
+const dmA = await one(`select b.body_uz, b.body_ru, b.body_en, b.button_url, b.total, d.telegram_id, d.status from broadcast_deliveries d
   join broadcasts b on b.id = d.broadcast_id join module_unlock_broadcasts mb on mb.broadcast_id = b.id
   where d.user_id = '${A}' and mb.module_id = '${M(2)}'`);
 ok(!!dmA && dmA.telegram_id === "111" && dmA.status === "pending", "A: one pending DM delivery for module 2");
 ok(dmA.body_uz.includes("«<b>RASM &amp; &lt;VIDEO&gt;</b>»"), "the DM names the module, HTML-escaped");
+ok(dmA.body_uz.includes("to'liq ko'rib chiqdingiz") && !dmA.body_uz.includes("\u2018"), "uz copy uses the plain ASCII apostrophe");
+ok(String(dmA.body_ru).includes("«<b>RASM &amp; &lt;VIDEO&gt;</b>»") && String(dmA.body_ru).includes("Открыт новый модуль"),
+  "ru copy, same escaped title");
+ok(String(dmA.body_en).includes("«<b>RASM &amp; &lt;VIDEO&gt;</b>»") && String(dmA.body_en).includes("A new module is open"),
+  "en copy, same escaped title");
 ok(dmA.button_url === `https://aicreator.academy/lessons?course=${C7}` && dmA.total === 1, "button → the course's lessons; total 1");
 const actA = await one(`select details from admin_actions where action = 'module_auto_unlocked' and target_user_id = '${A}'`);
 ok(actA.details.source === "backfill" && actA.details.dm === "queued", "A: module_auto_unlocked row (backfill, dm queued)");
@@ -125,6 +132,22 @@ const actB = await one(`select details from admin_actions where action = 'module
 ok(actB.details.dm === "no_start" && await val(`select count(*)::int from broadcast_deliveries where user_id = '${B}'`) === 0,
   "B never pressed Start: no delivery, recorded as no_start");
 ok(await val(`select queue_module_unlock_dm('${A}', '${C7}', '${M(2)}')`) === "already", "a second DM for the same module: 'already'");
+
+// staff (a teacher who is also a 7.0 student): the module opens, no DM
+await db.exec(`insert into lesson_progress (user_id, lesson_id, completed_at) values ('${S}', '${L(11)}', now()), ('${S}', '${L(12)}', now())`);
+ok(await ut(S) === 2 && await val(`select count(*)::int from broadcast_deliveries where user_id = '${S}'`) === 0,
+  "staff: unlocked, but no DM queued");
+ok((await one(`select details from admin_actions where action = 'module_auto_unlocked' and target_user_id = '${S}'`)).details.dm === "staff",
+  "staff: recorded as dm 'staff'");
+
+// the trigger's own lookups failing (here: course_tiers missing) never abort the progress write
+await db.exec(`alter table course_tiers rename to course_tiers_gone;
+  insert into lesson_progress (user_id, lesson_id, completed_at) values ('${J}', '${L(11)}', now());
+  alter table course_tiers_gone rename to course_tiers;`);
+ok(await val(`select count(*)::int from lesson_progress where user_id = '${J}' and completed_at is not null`) === 1,
+  "trigger lookup failure: the student's completion is kept");
+ok(await val(`select count(*)::int from admin_actions where action = 'module_auto_unlock_failed' and target_user_id = '${J}'`) === 1,
+  "trigger lookup failure is DB-visible");
 
 // broadcast kill-switch off → recorded, nothing queued
 await db.exec(`update platform_settings set value = '{"enabled": false}' where key = 'broadcast';
@@ -178,13 +201,30 @@ ok(await ut(F) === null, "F: trigger off → missed");
 const r1 = await one(`select reconcile_module_unlocks() r`);
 ok(r1.r.fixed === 2 && await ut(F) === 2 && await ut(G) === 2, "reconciler opened the next module for F and G");
 ok(await val(`select count(*)::int from admin_actions where action = 'module_unlock_reconciled'`) === 1, "module_unlock_reconciled recorded");
+ok(await val(`select count(*)::int from outbox`) === 0, "2 fixes: logged, admins NOT paged (a fix can be legitimate)");
+
+// H watched modules 1 AND 2 while the trigger was off; I and J finished module 1
+await db.exec(`alter table lesson_progress disable trigger trg_module_auto_unlock;
+  insert into lesson_progress (user_id, lesson_id, completed_at) values ('${H}', '${L(11)}', now()), ('${H}', '${L(12)}', now()),
+    ('${H}', '${L(21)}', now()), ('${I}', '${L(11)}', now()), ('${I}', '${L(12)}', now()), ('${J}', '${L(12)}', now())
+  on conflict (user_id, lesson_id) do update set completed_at = excluded.completed_at;
+  alter table lesson_progress enable trigger trg_module_auto_unlock;`);
+const r3 = await one(`select reconcile_module_unlocks() r`);
+ok(r3.r.fixed === 3 && await ut(H) === 3 && await ut(I) === 2 && await ut(J) === 2, "reconciler: H (two modules), I, J");
 ok(await val(`select count(*)::int from outbox where purpose = 'module_unlock_reconcile' and url like '%/botTKN/sendMessage'`) === 1,
-  "admins alerted through ops_net_post");
+  "3 fixes in one run: admins paged through ops_net_post");
+const hRows = (await db.query(`select details->>'module_id' m, details->>'dm' dm from admin_actions
+  where action = 'module_auto_unlocked' and target_user_id = '${H}' order by created_at, details->>'unlocked_through'`)).rows as any[];
+ok(hRows.length === 2 && hRows.some((r) => r.m === M(2) && r.dm === "superseded") && hRows.some((r) => r.m === M(3) && r.dm === "queued"),
+  "chain: one unlock row per module, the earlier one 'superseded'");
+const hDm = (await db.query(`select mb.module_id m from broadcast_deliveries d join module_unlock_broadcasts mb on mb.broadcast_id = d.broadcast_id
+  where d.user_id = '${H}'`)).rows as any[];
+ok(hDm.length === 1 && hDm[0].m === M(3), "chain: exactly ONE DM, for the last module opened");
 const r2 = await one(`select reconcile_module_unlocks() r`);
-ok(r2.r.fixed === 0 && r2.r.errors === 0, "second run: nothing to fix");
-ok(await val(`select count(*)::int from outbox`) === 1, "second run: no new alert");
+ok(r2.r.fixed === 0 && r2.r.errors === 0, "next run: nothing to fix");
+ok(await val(`select count(*)::int from outbox`) === 1, "next run: no new alert");
 const st = await one(`select value v from app_settings where key = 'module_unlock_reconcile_state'`);
-ok(st.v.checked === 6 && st.v.fixed === 0, "state row written (6 opted-in enrollments checked)");
+ok(st.v.checked === 10 && st.v.fixed === 0, "state row written (10 opted-in enrollments checked)");
 
 // ── grants ──
 for (const f of ["module_auto_unlock(uuid, uuid, text)", "queue_module_unlock_dm(uuid, uuid, uuid)", "reconcile_module_unlocks()"]) {
