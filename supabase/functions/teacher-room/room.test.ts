@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { curatorName, type GroupStat, renderEvening, renderMorning, runOnce, tashkentDate, tashkentMidnight } from "./room.ts";
+import { curatorName, type GroupStat, renderEvening, renderMorning, roomsFromConfig, runOnce, tashkentDate, tashkentMidnight } from "./room.ts";
 import { EVENING_OPENERS, MORNING_OPENERS, pick, tashkentDayNumber } from "./texts.ts";
 
 type Row = Record<string, any>;
@@ -69,15 +69,15 @@ function world(o: { claimed?: boolean; cfg?: Row | null; failSend?: boolean } = 
       select: () => b, eq: () => b,
       update: (p: Row) => { patch = p; return b; },
       insert: (p: Row) => { if (table === "admin_actions") actions.push(p); return Promise.resolve({ error: null }); },
-      maybeSingle: () => Promise.resolve({ data: o.cfg === null ? null : { value: o.cfg ?? { enabled: true, chat_id: -1004449580466 } }, error: null }),
+      maybeSingle: () => Promise.resolve({ data: o.cfg === null ? null : { value: o.cfg ?? { enabled: true, chat_id: -1004449580466, course_ids: ["c6"] } }, error: null }),
       then: (res: any) => { if (patch) updates.push({ table, patch }); return res({ error: null }); },
     };
     return b;
   };
   const rpc = (fn: string, args: Row) => {
     rpcs.push({ fn, args });
-    if (fn === "teacher_room_claim") return Promise.resolve({ data: o.claimed ?? true, error: null });
-    if (fn === "teacher_room_stats") return Promise.resolve({ data: SAMPLE, error: null });
+    if (fn === "teacher_room_claim_room") return Promise.resolve({ data: o.claimed ?? true, error: null });
+    if (fn === "teacher_room_stats_for") return Promise.resolve({ data: SAMPLE, error: null });
     return Promise.resolve({ data: null, error: null });
   };
   const send = (_m: string, p: Row) => {
@@ -93,13 +93,13 @@ Deno.test("runOnce: claims the day once, uses the right window, records the mess
   assertEquals(out.status, "ok");
   assertEquals(w.sent[0].chat_id, -1004449580466);
   assertEquals(w.sent[0].parse_mode, "HTML");
-  const stats = w.rpcs.find((r) => r.fn === "teacher_room_stats")!;
+  const stats = w.rpcs.find((r) => r.fn === "teacher_room_stats_for")!;
   assertEquals(stats.args._from, "2026-10-10T19:00:00.000Z");            // today 00:00 Tashkent
   assertEquals(w.updates.at(-1)!.patch.message_id, 77);
 
   const m = world();
   await runOnce({ admin: m.admin, send: m.send, now: () => NOW }, "morning");
-  const ms = m.rpcs.find((r) => r.fn === "teacher_room_stats")!;
+  const ms = m.rpcs.find((r) => r.fn === "teacher_room_stats_for")!;
   assertEquals([ms.args._from, ms.args._to], ["2026-10-09T19:00:00.000Z", "2026-10-10T19:00:00.000Z"]);   // yesterday
 });
 
@@ -113,4 +113,56 @@ Deno.test("runOnce: already sent today → nothing; switched off → nothing; a 
   assertEquals((await runOnce({ admin: f.admin, send: f.send, now: () => NOW }, "evening")).status, "send_failed");
   assertStringIncludes(f.updates.at(-1)!.patch.error, "kicked");
   assert(f.actions.some((x) => x.action === "teacher_room_post_failed"));
+});
+
+// ── one room per course (20261202042534, owner 2026-12-02) ──
+const ROOMS = {
+  enabled: true,
+  rooms: [
+    { key: "kuratorlar_6", chat_id: -1004449580466, course_ids: ["c6"], challenge: true },
+    { key: "kuratorlar_7", chat_id: -1005621724187, course_ids: ["c7"], title: "AI CREATORS CHALLENGE 7.0", challenge: true },
+    { key: "kuratorlar_7_claude", chat_id: -1005621724187, course_ids: ["cs"], title: "CLAUDE STUDIO", challenge: false },
+  ],
+};
+
+Deno.test("rooms: the old single-room config is the room kuratorlar_6; a room list is read as given", () => {
+  const legacy = roomsFromConfig({ chat_id: -1004449580466, course_ids: ["c6"] });
+  assertEquals(legacy, [{ key: "kuratorlar_6", chat_id: -1004449580466, thread_id: null, course_ids: ["c6"], title: null, challenge: true }]);
+  const r = roomsFromConfig(ROOMS);
+  assertEquals(r.map((x) => [x.key, x.chat_id, x.course_ids[0], x.title, x.challenge]), [
+    ["kuratorlar_6", -1004449580466, "c6", null, true],
+    ["kuratorlar_7", -1005621724187, "c7", "AI CREATORS CHALLENGE 7.0", true],
+    ["kuratorlar_7_claude", -1005621724187, "cs", "CLAUDE STUDIO", false],
+  ]);
+});
+
+Deno.test("runOnce: every room is claimed, reported and sent on its own (7.0 + CLAUDE STUDIO share one chat)", async () => {
+  const w = world({ cfg: ROOMS });
+  const out = await runOnce({ admin: w.admin, send: w.send, now: () => NOW }, "evening");
+  assertEquals(out.status, "ok");
+  assertEquals(w.sent.map((p) => p.chat_id), [-1004449580466, -1005621724187, -1005621724187]);
+  const claims = w.rpcs.filter((r) => r.fn === "teacher_room_claim_room").map((r) => r.args._room);
+  assertEquals(claims, ["kuratorlar_6", "kuratorlar_7", "kuratorlar_7_claude"]);
+  const courses = w.rpcs.filter((r) => r.fn === "teacher_room_stats_for").map((r) => r.args._course_ids[0]);
+  assertEquals(courses, ["c6", "c7", "cs"]);
+  assert(!String(w.sent[0].text).includes("📚"), "the 6.0 room keeps its old look (no title)");
+  assertStringIncludes(w.sent[1].text, "📚 <b>AI CREATORS CHALLENGE 7.0</b>");
+  assertStringIncludes(w.sent[2].text, "📚 <b>CLAUDE STUDIO</b>");
+});
+
+Deno.test("a non-challenge room never uses the lines about «the Challenge» (CLAUDE STUDIO), on any day", () => {
+  for (let d = 0; d < 60; d++) {
+    const t = NOW + d * 86_400_000;
+    for (const text of [renderMorning(SAMPLE, t, { challenge: false }), renderEvening(SAMPLE, t, { challenge: false })]) {
+      assert(!/challenge/i.test(text), `day ${d}: ${text.slice(0, 80)}`);
+    }
+  }
+});
+
+Deno.test("one room failing does not stop the others; the run says partial", async () => {
+  const w = world({ cfg: { ...ROOMS, rooms: [...ROOMS.rooms, { key: "", chat_id: 0, course_ids: [] }] } });
+  const out = await runOnce({ admin: w.admin, send: w.send, now: () => NOW }, "morning");
+  assertEquals(out.status, "partial");
+  assertEquals(w.sent.length, 3);
+  assert(w.actions.some((x) => x.action === "teacher_room_post_failed"));
 });
