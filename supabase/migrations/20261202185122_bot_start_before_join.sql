@@ -12,7 +12,9 @@
 --     batches, with a per-person attempt cap. It is also the heal for the people already stuck.
 --
 -- This file adds:
---   1. bot_start_join_probes — one row per person: attempts in the current cycle, last outcome, join/member/onboard times
+--   1. bot_start_join_probes — one row per person: attempts in the current cycle, last outcome, join/member/onboard times.
+--      Backfilled here once with the historical seed (private /start senders of the last 30 days with no profile —
+--      refusals were not recorded before this fix), so no tick has to scan webhook_inbox for /start.
 --   2. bot_start_join_due(limit, max_attempts) — who the reconciler probes next (backoff + cap)
 --   3. bot_start_join_record(...) — atomic outcome write (no read-modify-write in the edge function)
 --   4. bot_start_join_stuck(grace) — THE DETECTOR: refused, later seen in an active-course chat, still no profile after 1 h
@@ -20,10 +22,12 @@
 --   6. cron 'bot-start-join-reconcile' at 10,25,40,55 (no other edge job on those minutes; never :00 — lint E12)
 --   7. platform_settings.start_join_reconcile — kill-switch {"enabled": false}; "batch" / "max_attempts" tunable
 --
--- Attempt cap: a cycle starts at the person's latest refusal or /start (or a join). Backoff between probes: 10 min for
+-- Attempt cap: a cycle starts at the person's latest refusal (or a join; the backfilled seed at their last /start). Backoff between probes: 10 min for
 -- the first 3 tries, 2 h for the next 3, then 24 h; at most 12 tries per cycle (~6 days), and only for a refusal in
--- the last 14 days or a private /start in the last 30. A new /start or refusal starts a new cycle. Onboarded, staff
--- and guest (a member the bot gives no account to) end the cycle.
+-- the last 14 days or a seed /start in the last 30. A new refusal starts a new cycle. Onboarded, staff and guest
+-- (a member the bot gives no account to) end the cycle. An indeterminate probe is a counted 'unknown' try (an account
+-- Telegram cannot answer for must not sort first forever and starve the queue). Someone past the cap who is still
+-- seen in a group keeps the detector firing (once a day) — by design: a human has to look at them.
 
 -- ── 1. state ──
 create table if not exists public.bot_start_join_probes (
@@ -91,12 +95,10 @@ language sql stable security definer set search_path to 'public', 'pg_temp' as $
        and a.details->>'telegram_id' ~ '^[0-9]{1,15}$'
      group by 1
   ), seed as (
-    -- the historical seed (refusals were not recorded before this fix): private /start senders, last 30 days
-    select w.from_user_id as tg, max(w.received_at) as at
-      from public.webhook_inbox w
-     where w.received_at > now() - interval '30 days'
-       and w.chat_type = 'private' and w.text_preview like '/start%' and w.from_user_id is not null
-     group by 1
+    -- the backfilled historical seed and every person already in a cycle (a join-created row too), last 30 days
+    select p.telegram_id as tg, p.cycle_at as at
+      from public.bot_start_join_probes p
+     where p.cycle_at > now() - interval '30 days'
   ), sig as (
     select u.tg, max(u.at) as sig_at from (select tg, at from refused union all select tg, at from seed) u group by u.tg
   ), cand as (
@@ -107,7 +109,7 @@ language sql stable security definer set search_path to 'public', 'pg_temp' as $
      where s.tg > 0
        and not exists (select 1 from public.profiles pr where pr.telegram_id = s.tg)
        and (p.telegram_id is null
-            or s.sig_at > p.cycle_at                       -- a new /start or refusal starts a new cycle
+            or s.sig_at > p.cycle_at                       -- a new refusal starts a new cycle
             or (coalesce(p.last_outcome, '') not in ('onboarded', 'staff', 'guest', 'has_profile')
                 and p.attempts < greatest(coalesce(_max_attempts, 12), 1)
                 and coalesce(p.last_attempt_at, '-infinity'::timestamptz) <= now() - public.bot_start_join_backoff(p.attempts)))
@@ -171,19 +173,34 @@ $function$;
 revoke execute on function public.bot_start_join_record(bigint, timestamptz, text, text, jsonb) from public, anon, authenticated;
 grant execute on function public.bot_start_join_record(bigint, timestamptz, text, text, jsonb) to service_role;
 
--- ── 5. THE DETECTOR: refused, later seen in an active-course chat (posted there, or the bot saw the join / a member
---      probe), still no profile `_grace` after being seen. Staff and guests (members the bot gives no account to —
+-- ── 4b. the historical seed, once (replay-safe): private /start senders of the last 30 days without a profile ──
+insert into public.bot_start_join_probes (telegram_id, cycle_at)
+select w.from_user_id, max(w.received_at)
+  from public.webhook_inbox w
+ where w.received_at > now() - interval '30 days'
+   and w.chat_type = 'private' and w.text_preview like '/start%' and w.from_user_id > 0
+   and not exists (select 1 from public.profiles pr where pr.telegram_id = w.from_user_id)
+ group by w.from_user_id
+on conflict (telegram_id) do nothing;
+
+-- ── 5. THE DETECTOR: refused (or in the backfilled seed), later seen in an active-course chat (posted there, or the
+--      bot saw the join / a member probe), still no profile `_grace` after being seen. Staff and guests (members the bot gives no account to —
 --      already tracked as onboarding_guest_waiting) are not this failure. ──
 create or replace function public.bot_start_join_stuck(_grace interval default interval '1 hour')
 returns table (telegram_id bigint, refused_at timestamptz, seen_at timestamptz, seen_via text)
 language sql stable security definer set search_path to 'public', 'pg_temp' as $function$
   with refused as (
-    select (a.details->>'telegram_id')::bigint as tg, min(a.created_at) as refused_at
-      from public.admin_actions a
-     where a.action = 'bot_start_refused_not_member'
-       and a.created_at > now() - interval '14 days'
-       and a.details->>'telegram_id' ~ '^[0-9]{1,15}$'
-     group by 1
+    select u.tg, min(u.at) as refused_at from (
+      select (a.details->>'telegram_id')::bigint as tg, a.created_at as at
+        from public.admin_actions a
+       where a.action = 'bot_start_refused_not_member'
+         and a.created_at > now() - interval '14 days'
+         and a.details->>'telegram_id' ~ '^[0-9]{1,15}$'
+      union all
+      -- the seed rows (a join-created row's cycle_at is the join itself, so a later post is still required)
+      select p.telegram_id, p.cycle_at from public.bot_start_join_probes p
+       where p.cycle_at > now() - interval '14 days' and p.last_via is distinct from 'join'
+    ) u group by u.tg
   ), chats as (
     select ac.chat_id from public.bot_start_join_active_chats() ac
   ), seen as (
@@ -193,7 +210,7 @@ language sql stable security definer set search_path to 'public', 'pg_temp' as $
                and w.chat_id in (select chats.chat_id from chats)) as posted_at,
            case when p.join_seen_at > r.refused_at then p.join_seen_at end as joined_at,
            case when p.member_seen_at > r.refused_at then p.member_seen_at end as member_at,
-           p.last_outcome
+           p.last_outcome, p.last_attempt_at, p.created_at as row_created_at
       from refused r
       left join public.bot_start_join_probes p on p.telegram_id = r.tg
      where r.tg > 0
@@ -205,6 +222,8 @@ language sql stable security definer set search_path to 'public', 'pg_temp' as $
            when s.posted_at then 'posted' when s.joined_at then 'joined' else 'member_probe' end
     from seen s
    where coalesce(s.last_outcome, '') not in ('staff', 'guest')
+     -- a freshly backfilled seed row the reconciler has not reached yet is pending, not stuck (2 h to work through it)
+     and not (s.last_attempt_at is null and coalesce(s.row_created_at > now() - interval '2 hours', false))
      and least(s.posted_at, s.joined_at, s.member_at) is not null
      and least(s.posted_at, s.joined_at, s.member_at) < now() - coalesce(_grace, interval '1 hour')
 $function$;
@@ -276,8 +295,10 @@ begin
   insert into public.app_settings (key, value)
   values ('bot_start_join_watchdog_state', jsonb_build_object(
     'checked_at', now(), 'stuck', _stuck, 'stale', _stale, 'last_run', _last, 'quiet', _quiet,
-    'stuck_day',     case when _alerted > 0 and _stuck > 0 then to_jsonb(_key) else coalesce(_prev->'stuck_day', 'null'::jsonb) end,
-    'stuck_alerted', case when _alerted > 0 and _stuck > 0 then to_jsonb(_stuck) else coalesce(_prev->'stuck_alerted', '0'::jsonb) end,
+    'stuck_day',     case when _stuck = 0 then 'null'::jsonb
+                          when _alerted > 0 then to_jsonb(_key) else coalesce(_prev->'stuck_day', 'null'::jsonb) end,
+    'stuck_alerted', case when _stuck = 0 then '0'::jsonb
+                          when _alerted > 0 then to_jsonb(_stuck) else coalesce(_prev->'stuck_alerted', '0'::jsonb) end,
     'stale_day',     case when _alerted > 0 and _stale then to_jsonb(_key) else coalesce(_prev->'stale_day', 'null'::jsonb) end))
   on conflict (key) do update set value = excluded.value, updated_at = now();
   return jsonb_build_object('stuck', _stuck, 'stale', _stale, 'quiet', _quiet, 'alerted', _alerted);
@@ -285,6 +306,11 @@ end
 $function$;
 revoke execute on function public.bot_start_join_watchdog() from public, anon, authenticated;
 grant execute on function public.bot_start_join_watchdog() to service_role;
+
+-- ── 6b. a deploy heartbeat, so the first watchdog run (before the first reconcile tick) is not a false "never ran" ──
+insert into public.admin_actions (action, details)
+select 'start_join_reconcile', '{"status": "deployed", "source": "migration"}'::jsonb
+ where not exists (select 1 from public.admin_actions where action = 'start_join_reconcile');
 
 -- ── 7. settings (kill-switch) ──
 insert into public.platform_settings (key, value)

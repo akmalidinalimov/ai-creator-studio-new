@@ -63,7 +63,7 @@ export type ProbeOutcome = "onboarded" | "guest" | "staff" | "not_member" | "unk
 export interface JoinDeps {
   hasProfile(tgId: number): Promise<boolean>;
   clearNegativeCache(tgId: number): Promise<void>;
-  /** A private message from them is in webhook_inbox, or an nm_cache row exists: the bot may DM them. */
+  /** A private update from them is in webhook_inbox: they pressed Start, so the bot may DM them. */
   hasStartedBot(tgId: number): Promise<boolean>;
   /** resolveMembershipGroup — uncached, every active-course chat. */
   probe(tgId: number): Promise<Membership>;
@@ -132,8 +132,10 @@ export function quietHour(nowMs: number): boolean {
 
 /**
  * The reconciler leg. Bounded three ways: `batch` people per run (each probe is one getChatMember per active-course
- * chat, ~7–16 calls), a wall-clock budget, and the per-person attempt cap the SQL due-list enforces. A Telegram storm
- * (indeterminate) stops the run without recording anything, so nobody burns an attempt on Telegram's outage.
+ * chat, ~7–16 calls), a wall-clock budget, and the per-person attempt cap the SQL due-list enforces. An indeterminate
+ * probe (every chat errored: a 429 storm, or one account Telegram cannot answer for, e.g. deleted) stops the run, and
+ * that ONE person is recorded 'unknown' — a counted try, so they rotate to the back and hit the cap instead of
+ * sorting first forever and starving everyone behind them; a real storm costs one try per run.
  */
 export async function runStartJoinReconcile(
   deps: ReconcileDeps,
@@ -166,7 +168,11 @@ export async function runStartJoinReconcile(
     const m = await deps.probe(tg);
     out.probed++;
     const d = onboardDecision(m, true);
-    if (d === "unknown") { out.stopped = "indeterminate"; break; }
+    if (d === "unknown") {
+      out.stopped = "indeterminate";
+      await deps.record(tg, r.sig_at, "unknown", { via: "reconcile", attempt: (r.attempts ?? 0) + 1 });
+      break;
+    }
     if (d === "not_member") {
       out.not_member++;
       await deps.record(tg, r.sig_at, "not_member", { via: "reconcile", attempt: (r.attempts ?? 0) + 1 });

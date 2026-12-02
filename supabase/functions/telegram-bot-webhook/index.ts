@@ -2592,7 +2592,7 @@ async function sendUnregisteredReply(
     // NOT a member of any active-course group: plain text, NO keyboard/button/link (the security gate). The hint tells
     // someone who is about to join to come back. The refusal is DB-visible (one row per person per day): the
     // start-join reconciler and its watchdog find a refused person who joins later (start-join.ts).
-    await recordStartRefused(admin, tgId);
+    if (chatId === tgId) await recordStartRefused(admin, tgId);   // a private chat only: the bot may DM them later
     await sendMessage(chatId, `${t.nmNotMember} ${t.nmNotMemberHint}`);
     return;
   }
@@ -2649,13 +2649,12 @@ function startJoinCoreDeps(admin: any) {
       await admin.from("bot_conversation_state").delete()
         .eq("telegram_id", tg).eq("state", "nm_cache").eq("context->>member", "false");
     },
+    // ONLY a private update from them proves they pressed Start (every update is persisted to webhook_inbox). An nm_cache
+    // row does not: the username-link gate writes one for group posters who never opened the bot.
     hasStartedBot: async (tg: number) => {
       const { data: inbox } = await admin.from("webhook_inbox").select("id")
         .eq("from_user_id", tg).eq("chat_type", "private").limit(1);
-      if (Array.isArray(inbox) && inbox.length) return true;
-      const { data: st } = await admin.from("bot_conversation_state").select("telegram_id")
-        .eq("telegram_id", tg).eq("state", "nm_cache").maybeSingle();
-      return !!st;
+      return Array.isArray(inbox) && inbox.length > 0;
     },
     probe: (tg: number) => resolveMembershipGroup(admin, tg) as Promise<Membership>,
     onboard,

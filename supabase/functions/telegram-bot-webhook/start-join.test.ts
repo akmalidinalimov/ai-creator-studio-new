@@ -164,12 +164,13 @@ Deno.test("reconcile: the batch bounds the due list and the probes; the attempt 
   assertEquals(r2.dueArgs()?.[0], 25);
 });
 
-Deno.test("reconcile: a Telegram storm stops the run and records nothing for that person", async () => {
+Deno.test("reconcile: an indeterminate probe stops the run; that one person gets a counted 'unknown' try (no starvation)", async () => {
   const r = reconcileDeps([row(1), row(2), row(3)], { probe: (tg) => tg === 2 ? STORM : NOT });
   const out = await runStartJoinReconcile(r.deps);
   assertEquals(out.stopped, "indeterminate");
   assertEquals(r.probed, [1, 2]);
-  assertEquals(r.records.map((x) => x[0]), [1]);
+  assertEquals(r.records.map((x) => [x[0], x[2]]), [[1, "not_member"], [2, "unknown"]]);
+  assert(!r.onboarded.length);
 });
 
 Deno.test("reconcile: someone registered meanwhile is recorded has_profile and never probed", async () => {
