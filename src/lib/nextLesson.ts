@@ -11,6 +11,17 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { isUuid } from "@/lib/miniappLinks";
 
+/**
+ * The modules a student may open: the tier's limit, raised by the modules they earned by finishing the one before
+ * (enrollments.unlocked_through, course_tiers.auto_unlock_next — 20261202175500). NULL = every module.
+ * The SAME rule as SQL public.effective_module_limit() and supabase/functions/_shared/module-limit.ts:
+ * never a bare Math.max — an unlimited tier (null) must stay unlimited.
+ */
+export function effectiveModuleLimit(tierLimit: number | null | undefined, unlockedThrough: number | null | undefined): number | null {
+  if (typeof tierLimit !== "number") return null;
+  return typeof unlockedThrough === "number" ? Math.max(tierLimit, unlockedThrough) : tierLimit;
+}
+
 export interface CourseMeta {
   id: string;
   title: string;
@@ -128,6 +139,8 @@ export function pickResume(rows: CourseRow[]): CourseRow | undefined {
 export interface EnrollmentRow {
   course_id: string;
   courses: CourseMeta | null;
+  /** Modules earned by finishing the previous one (null = none). */
+  unlocked_through?: number | null;
   course_tiers: { module_limit: number | null } | null;
 }
 
@@ -137,7 +150,7 @@ type Client = SupabaseClient | { from: SupabaseClient["from"] };
 export async function fetchEnrollments(client: Client, userId: string): Promise<EnrollmentRow[]> {
   const { data, error } = await (client as SupabaseClient)
     .from("enrollments")
-    .select("course_id, tier_id, courses(*), course_tiers(module_limit)")
+    .select("course_id, tier_id, unlocked_through, courses(*), course_tiers(module_limit)")
     .eq("user_id", userId);
   if (error) throw error;
   return (data || []) as unknown as EnrollmentRow[];
@@ -149,7 +162,7 @@ export async function fetchCourseRow(client: Client, userId: string, e: Enrollme
   if (!c) return null;
   // Tier cap: null = unlimited. Modules are ranked by position (matching
   // has_module_access); only the first `limit` modules are accessible.
-  const limit: number | null = e.course_tiers?.module_limit ?? null;
+  const limit: number | null = effectiveModuleLimit(e.course_tiers?.module_limit, e.unlocked_through);
   const { data: lessonsData } = await (client as SupabaseClient)
     .from("lessons")
     .select("id, position, title, duration_seconds, modules!inner(id, course_id, position, title, always_open)")

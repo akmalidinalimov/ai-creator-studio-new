@@ -183,6 +183,7 @@
     "moduleDone": "{{completed}} / {{total}} dars · yakunlandi",
     "moduleActive": "{{completed}} / {{total}} dars · davom etmoqda",
     "moduleAvailable": "{{completed}} / {{total}} dars",
+    "moduleLockedNext": "🔒 Oldingi modul darslarini to‘liq ko‘ring — bu modul o‘zi ochiladi",
     "moduleLockedTier": "🔒 Bu modul tarifingizga kirmaydi",
     "lessonMeta": "{{minutes}} daqiqa",
     "lessonHereMeta": "{{minutes}} daqiqa · +{{xp}} XP",
@@ -820,6 +821,8 @@
       "hint": "Barcha modullarga to'liq kirish uchun modul sonini bo'sh qoldiring.",
       "namePh": "Tarif nomi (masalan, Premium)",
       "all": "Hammasi",
+      "autoUnlock": "Keyingi modul avtomatik ochilsin",
+      "autoUnlockHint": "Talaba oxirgi ochiq modulning barcha darslarini ko‘rsa, keyingi modul unga o‘zi ochiladi (bot xabar yuboradi). Pullik tarif chegarasi uchun yoqmang.",
       "ofModules": "{{n}} moduldan",
       "deleteConfirm": "Tarif o'chirilsinmi? Undagi o'quvchilar to'liq kirish oladi."
     },

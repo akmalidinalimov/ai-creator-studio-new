@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { aggregateHomeworkState, getHomeworkStateChip, type AssignableItem } from "@/lib/homeworkAssignable";
 import { useActiveCourse } from "@/hooks/useActiveCourse";
 import { chooseCourse } from "@/lib/activeCourse";
+import { effectiveModuleLimit } from "@/lib/nextLesson";
 import {
   ProgressRing,
   SectionHeader,
@@ -67,6 +68,8 @@ export default function Lessons() {
   const [courseTitle, setCourseTitle] = useState("");
   const [modules, setModules] = useState<ModuleRec[]>([]);
   const [moduleLimit, setModuleLimit] = useState<number | null>(null);
+  // course_tiers.auto_unlock_next: the next module opens by itself once the previous one is watched
+  const [autoUnlock, setAutoUnlock] = useState(false);
   const [completed, setCompleted] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   // Module-end homework (module-homework feature, 2026-08-18): student_assignable_homework()
@@ -87,7 +90,7 @@ export default function Lessons() {
           supabase.from("profiles").select("account_type").eq("id", user.id).maybeSingle(),
           supabase
             .from("enrollments")
-            .select("course_id, tier_id, courses(*), course_tiers(module_limit)")
+            .select("course_id, tier_id, unlocked_through, courses(*), course_tiers(module_limit, auto_unlock_next)")
             .eq("user_id", user.id),
         ]);
         if (enrollRes.error) throw enrollRes.error;
@@ -140,11 +143,13 @@ export default function Lessons() {
         // is the "primary" one to browse here, and to scope the lesson_progress query.
         const perCourse = enrollments.map((e: any) => {
           const c = e.courses;
-          const limit: number | null = e.course_tiers?.module_limit ?? null;
+          // the tier limit raised by modules earned by finishing the previous one (20261202175500)
+          const limit: number | null = effectiveModuleLimit(e.course_tiers?.module_limit, e.unlocked_through);
+          const autoUnlock = e.course_tiers?.auto_unlock_next === true;
           const allModules = modulesByCourse.get(c.id) || [];
           const accessibleModules = limit == null ? allModules : allModules.filter((m, i) => i < limit || m.alwaysOpen);
           const orderedLessons = accessibleModules.flatMap((m) => m.lessons);
-          return { id: c.id as string, title: c.title as string, published: c.published !== false, moduleLimit: limit, allModules, orderedLessons };
+          return { id: c.id as string, title: c.title as string, published: c.published !== false, moduleLimit: limit, autoUnlock, allModules, orderedLessons };
         });
 
         const allAccessibleLessonIds = perCourse.flatMap((c) => c.orderedLessons.map((l) => l.id));
@@ -191,6 +196,7 @@ export default function Lessons() {
         setCourseTitle(primary.title);
         setModules(primary.allModules);
         setModuleLimit(primary.moduleLimit);
+        setAutoUnlock(primary.autoUnlock);
         setCompleted(completedSet);
       } catch (e) {
         if (!cancelled) { console.error("[Lessons] load failed", e); setError(true); }
@@ -358,7 +364,11 @@ export default function Lessons() {
               if (state === "done") meta = t("darslar.moduleDone", { completed: formatXp(doneCount, i18n.language), total: formatXp(total, i18n.language) });
               else if (state === "active") meta = t("darslar.moduleActive", { completed: formatXp(doneCount, i18n.language), total: formatXp(total, i18n.language) });
               else if (state === "available") meta = t("darslar.moduleAvailable", { completed: formatXp(doneCount, i18n.language), total: formatXp(total, i18n.language) });
-              else lockReason = t("darslar.moduleLockedTier"); // state === "locked" is always the tier-cap case now
+              // state === "locked" is the tier-cap case; on an auto-unlock tier the FIRST locked module opens by itself
+              // once the module before it is fully watched (module_auto_unlock), so say that instead of "not in your plan"
+              else lockReason = autoUnlock && moduleLimit != null && rank === moduleLimit + 1
+                ? t("darslar.moduleLockedNext")
+                : t("darslar.moduleLockedTier");
 
               const handleModuleClick =
                 state === "done" || state === "available"

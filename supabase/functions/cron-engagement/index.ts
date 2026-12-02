@@ -98,6 +98,7 @@ import {
 import type { MiniAppSrc } from "../_shared/miniapp-links.ts";
 import type { SendOutcome } from "../_shared/telegram-send.ts";
 import { loadStaffOnlyIds, skipStaffOnly } from "../_shared/student-audience.ts";
+import { ENROLLMENT_LIMIT_SELECT, effectiveModuleLimitOf } from "../_shared/module-limit.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -388,7 +389,7 @@ async function loadGroups(ctx: Ctx): Promise<Map<string, string | null> | null> 
 // enrollments is UNIQUE (user_id, course_id), so the per-user tier lookup's maybeSingle() could never
 // see two rows; the bulk read gives the same answer.
 async function loadEnrollments(ctx: Ctx): Promise<Map<string, Row[]> | null> {
-  const r = await fetchAllKeyset(ctx.admin, "enrollments", "id, user_id, course_id, course_tiers(module_limit)", "id", (q) => q);
+  const r = await fetchAllKeyset(ctx.admin, "enrollments", `id, user_id, course_id, ${ENROLLMENT_LIMIT_SELECT}`, "id", (q) => q);
   if (r.error) {
     prefetchFailed(ctx, "enrollments", r.error);
     return null;
@@ -474,20 +475,19 @@ async function resolveUserCourseId(ctx: Ctx, userId: string, groupId: string | n
   return fallback;
 }
 
-// A student's module_limit for a course: NULL = unlimited (every 4.0 student) → no clamp.
+// A student's module_limit for a course: NULL = unlimited (every 4.0 student) → no clamp. The tier limit raised by
+// the modules they earned (enrollments.unlocked_through — the same rule as SQL effective_module_limit).
 async function moduleLimitFor(ctx: Ctx, userId: string, courseId: string): Promise<number | null> {
   if (!userId || !courseId) return null;
   const enrollments = await ctx.enrollments();
-  let lim: unknown;
   if (enrollments) {
     const row = (enrollments.get(userId) || []).find((e) => e.course_id === courseId);
-    lim = (row as any)?.course_tiers?.module_limit;
+    return effectiveModuleLimitOf(row);
   } else {
-    const { data } = await ctx.admin.from("enrollments").select("course_tiers(module_limit)")
+    const { data } = await ctx.admin.from("enrollments").select(ENROLLMENT_LIMIT_SELECT)
       .eq("user_id", userId).eq("course_id", courseId).maybeSingle();
-    lim = (data as any)?.course_tiers?.module_limit;
+    return effectiveModuleLimitOf(data);
   }
-  return typeof lim === "number" ? lim : null;
 }
 
 // Modules + published lessons of a course, fetched once per run. A FAILED read is not cached (the next

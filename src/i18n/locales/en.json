@@ -183,6 +183,7 @@
     "moduleDone": "{{completed}} / {{total}} lessons · completed",
     "moduleActive": "{{completed}} / {{total}} lessons · in progress",
     "moduleAvailable": "{{completed}} / {{total}} lessons",
+    "moduleLockedNext": "🔒 Finish every lesson of the previous module — this one then opens by itself",
     "moduleLockedTier": "🔒 Not included in your plan",
     "lessonMeta": "{{minutes}} min",
     "lessonHereMeta": "{{minutes}} min · +{{xp}} XP",
@@ -820,6 +821,8 @@
       "hint": "Leave the module count empty for full access to all modules.",
       "namePh": "Tier name (e.g. Premium)",
       "all": "All",
+      "autoUnlock": "Open the next module automatically",
+      "autoUnlockHint": "When a student finishes every lesson of their last open module, the next one opens for them (the bot sends a DM). Do not turn on for a paid plan limit.",
       "ofModules": "of {{n}} modules",
       "deleteConfirm": "Delete this tier? Students on it will fall back to full access."
     },

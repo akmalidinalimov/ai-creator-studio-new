@@ -76,6 +76,7 @@ import { cancelVoiceRequests, onBridgeVoice, onVoicePick, remainingLine, type Vo
 import { normalizeVoiceState, restoreVoiceRequest, type VoiceRequest } from "../_shared/voice-requests.ts";
 import { createDailyTasks } from "./daily-tasks.ts";
 import { DAILY_COPY } from "../_shared/daily-task-render.ts";
+import { ENROLLMENT_LIMIT_SELECT, effectiveModuleLimitOf } from "../_shared/module-limit.ts";
 import { createWeekApproval } from "./week-approval.ts";
 import {
   type Locale as TaskLocale, parseTaskCardCb, refusalText, renderTaskCard, TASK_BODY_STATE,
@@ -2692,16 +2693,16 @@ async function getFirstLesson(admin: any, courseId: string) {
 // A student's module_limit for a course: NULL = unlimited (every AI CREATORS 4.0
 // student, plus any VIP/Full tier) → callers skip ALL filtering, so behavior is
 // byte-identical for the 489. A number N = only the first N modules (by position)
-// are accessible.
+// are accessible — raised by the modules the student earned by finishing the one before
+// (enrollments.unlocked_through, 20261202175500; the same rule as SQL effective_module_limit).
 async function moduleLimitFor(admin: any, userId: string, courseId: string): Promise<number | null> {
   if (!userId || !courseId) return null;
   const { data } = await admin
     .from("enrollments")
-    .select("course_tiers(module_limit)")
+    .select(ENROLLMENT_LIMIT_SELECT)
     .eq("user_id", userId).eq("course_id", courseId)
     .maybeSingle();
-  const lim = (data as any)?.course_tiers?.module_limit;
-  return typeof lim === "number" ? lim : null;
+  return effectiveModuleLimitOf(data);
 }
 
 // Module IDs the student CANNOT access, across all their tiered enrollments.
@@ -2710,10 +2711,10 @@ async function getBlockedModuleIds(admin: any, userId: string): Promise<Set<stri
   const blocked = new Set<string>();
   const { data: enrs } = await admin
     .from("enrollments")
-    .select("course_id, course_tiers(module_limit)")
+    .select(`course_id, ${ENROLLMENT_LIMIT_SELECT}`)
     .eq("user_id", userId);
   for (const e of (enrs || []) as any[]) {
-    const lim = e?.course_tiers?.module_limit;
+    const lim = effectiveModuleLimitOf(e);
     if (typeof lim !== "number") continue; // unlimited → nothing blocked
     const { data: mods } = await admin
       .from("modules")
