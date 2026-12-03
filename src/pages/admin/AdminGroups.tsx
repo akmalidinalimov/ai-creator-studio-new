@@ -18,6 +18,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useAuth } from "@/contexts/AuthContext";
 import { getSiteUrl } from "@/lib/siteUrl";
 import { mutate, mutateMany } from "@/lib/mutate";
+import { escapeLike, parseTeacherInput, pickTeacher, TEACHER_PICK_ERROR } from "@/lib/teacherLookup";
 import { DAILY_TOPIC_MSG, dailyTopicError, dailyTopicSaveMessage, parseTopicUrl } from "@/lib/dailyTaskTopic";
 import { CLEAR_GROUP_WARNING, dbMoveRefusalText, isEngineFailure, loadGroupMovePlan } from "@/lib/courseMove";
 import { toast } from "sonner";
@@ -452,15 +453,20 @@ function GroupFormDialog({
     setBusy(true);
     try {
       let teacher_id: string | null = teacherPick || null;
-      const tIn = teacherInput.trim().replace(/^@+/, "");
+      const tIn = parseTeacherInput(teacherInput);
       if (tIn) {
-        let q = supabase.from("profiles").select("id").limit(1);
-        if (/^\d+$/.test(tIn)) q = q.eq("telegram_id", Number(tIn));
-        else q = q.eq("telegram_username", tIn as any);
-        const { data, error } = await q.maybeSingle();
-        if (error || !data) { toast.error("Teacher not found by Telegram id/username"); setBusy(false); return; }
-        teacher_id = (data as any).id;
+        // 2026-12-03 identity audit (F7): case-insensitive, unique, and LINKED to a Telegram account — never the first
+        // profile that happens to carry a (possibly stale) @username. See src/lib/teacherLookup.ts.
+        const base = supabase.from("profiles").select("id, name, telegram_id, telegram_username").limit(5);
+        const { data, error } = tIn.kind === "telegram_id"
+          ? await base.eq("telegram_id", tIn.id)
+          : await base.ilike("telegram_username", escapeLike(tIn.username));
+        if (error) { toast.error("Ustozni qidirib bo'lmadi: " + error.message); setBusy(false); return; }
+        const pick = pickTeacher((data || []) as any, tIn);
+        if (!pick.ok) { toast.error(TEACHER_PICK_ERROR[pick.reason]); setBusy(false); return; }
+        teacher_id = pick.id;
         await mutate(() => supabase.from("user_roles").insert({ user_id: teacher_id!, role: "teacher" as any }));
+        toast.message(`Ustoz: ${pick.name || teacher_id}`);
       }
       const payload: any = {
         name: name.trim(),
