@@ -345,9 +345,15 @@ Deno.serve(async (req) => {
       }).then(() => {}, () => {});
     } else {
       failed++;
+      // 2026-12-03: this row carried no reason, so 2 retired teachers who blocked the bot "failed" every day for 60
+      // days and nobody could tell a dead recipient from a broken report. A recipient non-delivery is now its own
+      // (expected) signal; anything else stays teacher_daily_report_failed, which alerts (ops_signal_registry).
       await admin.from("admin_actions").insert({
-        actor_user_id: null, action: "teacher_daily_report_failed",
-        details: { teacher_id: t.teacher_id, telegram_id: t.telegram_id },
+        actor_user_id: null,
+        action: rep.recipient ? "teacher_daily_report_unreachable" : "teacher_daily_report_failed",
+        target_user_id: t.teacher_id,
+        details: { teacher_id: t.teacher_id, telegram_id: t.telegram_id, error: rep.error, terminal: rep.terminal,
+                   recipient_error: rep.recipient },
       }).then(() => {}, () => {});
     }
 
