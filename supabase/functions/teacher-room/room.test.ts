@@ -166,3 +166,20 @@ Deno.test("one room failing does not stop the others; the run says partial", asy
   assertEquals(w.sent.length, 3);
   assert(w.actions.some((x) => x.action === "teacher_room_post_failed"));
 });
+
+Deno.test("roomsFromConfig: the 2026-12-03 config (kuratorlar_6 removed) never brings it back from the legacy keys", () => {
+  // live platform_settings.teacher_room after 20261203063946: rooms lost kuratorlar_6, the legacy top-level keys stayed
+  const cfg = {
+    rooms: [
+      { key: "kuratorlar_7", title: "AI CREATORS CHALLENGE 7.0", chat_id: -1005621724187, challenge: true, thread_id: null,
+        course_ids: ["a13b606e-11d3-47e5-a2ff-6815790f7311"] },
+      { key: "kuratorlar_7_claude", title: "CLAUDE STUDIO", chat_id: -1005621724187, challenge: false, thread_id: null,
+        course_ids: ["36e79750-6dd6-4f1d-ac6f-c74c7237ec86"] },
+    ],
+    chat_id: -1004449580466, enabled: true, thread_id: null, course_ids: ["f502f631-2104-4834-b6c2-702cd3080e27"],
+    evening_hour: 21, morning_hour: 9,
+  };
+  const r = roomsFromConfig(cfg);
+  assertEquals(r.map((x) => x.key), ["kuratorlar_7", "kuratorlar_7_claude"]);
+  assert(!r.some((x) => x.chat_id === -1004449580466 || x.course_ids.includes("f502f631-2104-4834-b6c2-702cd3080e27")));
+});

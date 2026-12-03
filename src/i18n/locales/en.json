@@ -284,6 +284,7 @@
       "alreadyGradedBody": "Resubmit anyway? The old grade is archived and a new one will be pending.",
       "resubmitConfirmCta": "Yes, resubmit",
       "errNotAssignable": "This homework isn't available to you. Try refreshing the page.",
+      "errCourseClosed": "The «{{course}}» course has ended — homework for this course is no longer accepted.",
       "errImageNotFound": "Image not found. Please try uploading again.",
       "errAuth": "Your session expired. Please sign in again.",
       "errGeneric": "Something went wrong. Please try again.",

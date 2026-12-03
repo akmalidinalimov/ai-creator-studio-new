@@ -38,6 +38,7 @@ import {
   type HomeworkFileKind,
 } from "./media.ts";
 import { resolveTaskGroupId } from "./task-group.ts";
+import { courseClosedGate } from "./course-closed-gate.ts";
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -628,6 +629,11 @@ Deno.serve(async (req) => {
     await logOutcome(admin, false, userId, { reason: "invalid_assignment_id" });
     return json({ error: "invalid_assignment_id" }, 400);
   }
+
+  // Closed course (2026-12-03, course-closed-gate.ts): a task of an unpublished course (5.0, 6.0) is refused here, before
+  // any file check, the assignable-set RPC or the topic post. 409 course_closed + one 'homework_refused_course_closed' row.
+  const closedResp = await courseClosedGate(admin, userId, assignmentId, isMultipart ? "upload" : "json");
+  if (closedResp) return closedResp;
 
   if (isMultipart) {
     if (!files.length) {
