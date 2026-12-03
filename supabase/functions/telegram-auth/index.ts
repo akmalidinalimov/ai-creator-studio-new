@@ -1,8 +1,8 @@
-// Telegram Login Widget callback. Verifies HMAC, links to existing profile by telegram_username,
+// Telegram Login Widget callback. Verifies HMAC, finds the profile linked to this Telegram id (never by @username),
 // then issues a magic link and redirects the user to it (signing them in).
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
-import { createHash, createHmac } from "node:crypto";
-import { likeEscape } from "../_shared/username.ts";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { logHealthOnce } from "../_shared/edge.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -28,7 +28,8 @@ function verify(payload: TgPayload, botToken: string): boolean {
     .join("\n");
   const secret = createHash("sha256").update(botToken).digest();
   const computed = createHmac("sha256", secret).update(dataCheckString).digest("hex");
-  return computed === hash;
+  const a = new TextEncoder().encode(computed), b = new TextEncoder().encode(String(hash || ""));
+  return a.length === b.length && timingSafeEqual(a, b); // constant-time
 }
 
 Deno.serve(async (req) => {
@@ -61,54 +62,20 @@ Deno.serve(async (req) => {
       return new Response(JSON.stringify({ error: "Invalid Telegram signature" }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
-    // Step 1: match by telegram_id (primary identity).
-    let profile: any = null;
-    let matchedBy: "telegram_id" | "telegram_username" = "telegram_id";
-    {
-      const { data } = await admin.from("profiles").select("id, email, telegram_id, telegram_username").eq("telegram_id", tg.id).maybeSingle();
-      profile = data;
+    // Match by telegram_id ONLY (2026-12-03 audit, F2). This endpoint used to fall back to matching a profile with no
+    // telegram_id by @username — with no membership or role check — and then link it and hand out a magic link. A
+    // username is not owned: anyone who renamed to a pre-created student's or teacher's @ and signed in with the
+    // Telegram widget got that account. Nothing in the web app calls this function any more; first-time linking lives
+    // in the bot and the Mini App, which gate it. A refusal is DB-visible (an empty admin_actions trail would hide probing).
+    const { data: profile } = await admin.from("profiles").select("id, email, telegram_id, telegram_username, status")
+      .eq("telegram_id", tg.id).maybeSingle();
+    if (!profile || (profile.status && profile.status !== "active")) {
+      // one row per Telegram id per day: a signed widget payload is replayable for 24 h
+      await logHealthOnce(admin, "telegram_web_login_refused", String(tg.id),
+        { telegram_id: tg.id, telegram_username: tg.username || null, archived: !!profile }, { source: "telegram-auth" });
+      return new Response(JSON.stringify({ error: "Bu Telegram hisobi hali platformaga ulanmagan. Botga /start yozing yoki adminga murojaat qiling." }), { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
-    // Step 2 fallback: match by telegram_username among profiles WITHOUT a telegram_id yet.
-    if (!profile && tg.username) {
-      const cleaned = tg.username.replace(/^@+/, "").toLowerCase();
-      if (cleaned) {
-        const { data } = await admin
-          .from("profiles")
-          .select("id, email, telegram_id, telegram_username")
-          .is("telegram_id", null)
-          .ilike("telegram_username", likeEscape(cleaned))
-          .order("updated_at", { ascending: false })
-          .limit(2);
-        if (data && data.length > 0) {
-          if (data.length > 1) {
-            console.warn("[telegram-auth] multiple username-only profiles matched", { username: cleaned, count: data.length });
-          }
-          profile = data[0];
-          matchedBy = "telegram_username";
-        }
-      }
-    }
-    if (!profile) {
-      return new Response(JSON.stringify({ error: `No account linked to @${tg.username || tg.id}. Ask your admin to add you.` }), { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-    }
-
-    // Backfill telegram_id on first match by username.
-    if (!profile.telegram_id) {
-      await admin
-        .from("profiles")
-        .update({ telegram_id: tg.id, telegram_username: tg.username || profile.telegram_username, updated_at: new Date().toISOString() })
-        .eq("id", profile.id)
-        .is("telegram_id", null);
-      console.log("[telegram-auth] backfilled telegram_id", { profile_id: profile.id, telegram_id: tg.id, matched_by: matchedBy, source: "web" });
-      try {
-        await admin.from("audit_log").insert({
-          actor_user_id: profile.id,
-          target_user_id: profile.id,
-          action: "profile_telegram_id_backfilled",
-          new_value: { profile_id: profile.id, telegram_id: tg.id, telegram_username: tg.username || null, source: "web" },
-        });
-      } catch (_e) { /* ignore */ }
-    } else if (tg.username && (profile.telegram_username || "").toLowerCase() !== tg.username.toLowerCase()) {
+    if (tg.username && (profile.telegram_username || "").toLowerCase() !== tg.username.toLowerCase()) {
       await admin.from("profiles").update({ telegram_username: tg.username }).eq("id", profile.id);
     }
 
@@ -116,7 +83,8 @@ Deno.serve(async (req) => {
     const { data: linkData, error: linkErr } = await admin.auth.admin.generateLink({
       type: "magiclink",
       email: profile.email,
-      options: { redirectTo: payload.redirectTo || `${new URL(req.url).origin}/dashboard` },
+      // fixed landing page: a caller-chosen redirectTo is not honoured (nothing in the app calls this function)
+      options: { redirectTo: `${(Deno.env.get("SITE_URL") || "https://aicreator.academy").replace(/\/$/, "")}/dashboard` },
     });
     if (linkErr) {
       return new Response(JSON.stringify({ error: linkErr.message }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
