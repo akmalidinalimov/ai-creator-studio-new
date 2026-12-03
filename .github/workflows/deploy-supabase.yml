@@ -135,19 +135,11 @@ jobs:
           echo "has_fns=$([ -s fns.txt ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "has_migs=$([ -s migs.txt ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy changed edge functions
-        if: steps.gate.outputs.enabled == 'true' && steps.diff.outputs.has_fns == 'true'
-        env:
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-        run: |
-          set -euo pipefail
-          while read -r fn; do
-            [ -z "$fn" ] && continue
-            echo "::group::deploy $fn"
-            npx --yes "$SUPABASE_CLI" functions deploy "$fn" --project-ref "$PROJECT_REF" --use-api --yes
-            echo "::endgroup::"
-          done < fns.txt
-
+      # ORDER: migrations BEFORE functions (since 2026-12-03). New function code depends on its migration (new
+      # columns/RPCs), while migrations here are additive and never call a function synchronously (pg_net is async).
+      # Functions-first ran new code against the old schema whenever a migration was refused or failed (#348, during
+      # the outage); now a refused or failed migration stops the run before any function ships, and the
+      # owner is notified by the failure step below.
       - name: Apply new migrations (label-gated, ledgered)
         if: steps.gate.outputs.enabled == 'true' && steps.diff.outputs.has_migs == 'true'
         env:
@@ -182,6 +174,30 @@ jobs:
             exit 0
           fi
 
+          # Labels of the merged PR that produced commit $1. GitHub links a merge commit to its PR asynchronously, and
+          # during the 2026-12-02 Actions outage that link lagged for minutes: three approved migrations were refused
+          # ("lacks the 'migration-approved' label") and had to be re-run by hand. So: (1) ask the commit->PR link,
+          # retrying; (2) if it stays empty, read the PR number from the squash-merge subject "... (#NNN)" and accept
+          # that PR ONLY if GitHub says it is merged AND its merge_commit_sha is exactly this commit. Fails closed.
+          pr_labels() {
+            local sha="$1" labels="" n subj num
+            for n in 1 2 3 4 5 6; do
+              labels=$(gh api "repos/${{ github.repository }}/commits/${sha}/pulls" \
+                         --jq '[.[] | select(.merged_at != null) | .labels[].name] | join(",")' 2>/dev/null || echo "")
+              [ -n "$labels" ] && { echo "$labels"; return 0; }
+              subj=$(git log -1 --format=%s "$sha")
+              num=$(printf '%s' "$subj" | sed -nE 's/.*\(#([0-9]+)\)$/\1/p')
+              if [ -n "$num" ]; then
+                labels=$(gh api "repos/${{ github.repository }}/pulls/${num}" \
+                           --jq "select(.merged == true and .merge_commit_sha == \"${sha}\") | [.labels[].name] | join(\",\")" \
+                           2>/dev/null || echo "")
+                [ -n "$labels" ] && { echo "$labels"; return 0; }
+              fi
+              [ "$n" -lt 6 ] && sleep 20
+            done
+            echo ""
+          }
+
           # Gate: the merged PR that ADDED each file must carry the migration-approved label (on a push that is this
           # commit's PR, exactly as before; on a manual `since` run it is each file's own PR, never the newest one's).
           while read -r path; do
@@ -192,7 +208,7 @@ jobs:
               echo "::error::$(basename "$path") changed after the PR that added it (${ADDED_IN:0:7}). NOT applying anything."
               exit 1
             fi
-            LABELS=$(gh api "repos/${{ github.repository }}/commits/${ADDED_IN}/pulls" --jq '[.[].labels[].name] | join(",")' || echo "")
+            LABELS=$(pr_labels "$ADDED_IN")
             echo "$(basename "$path"): added in ${ADDED_IN:0:7}, PR labels: $LABELS"
             if ! echo "$LABELS" | grep -q 'migration-approved'; then
               echo "::error::$(basename "$path") is unapplied but the PR that added it lacks the 'migration-approved' label. NOT applying anything."
@@ -212,6 +228,19 @@ jobs:
             echo "applied + ledgered"
             echo "::endgroup::"
           done < unapplied.txt
+
+      - name: Deploy changed edge functions
+        if: steps.gate.outputs.enabled == 'true' && steps.diff.outputs.has_fns == 'true'
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          while read -r fn; do
+            [ -z "$fn" ] && continue
+            echo "::group::deploy $fn"
+            npx --yes "$SUPABASE_CLI" functions deploy "$fn" --project-ref "$PROJECT_REF" --use-api --yes
+            echo "::endgroup::"
+          done < fns.txt
 
       - name: Notify owner on failure (best-effort)
         if: failure()
