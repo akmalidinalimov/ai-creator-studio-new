@@ -1,4 +1,4 @@
-// PGlite end-to-end check of 20261203185712_unwatched_signal_watchdog.sql. Not a *.test.ts on purpose (CI's
+// PGlite end-to-end check of 20261203190045_unwatched_signal_watchdog.sql. Not a *.test.ts on purpose (CI's
 // `deno test supabase/functions/` must not fetch PGlite).
 //   deno run -A --node-modules-dir=none supabase/functions/_watchdogs/testing/unwatched-signal-check.ts
 import { PGlite } from "npm:@electric-sql/pglite@0.5.8";
@@ -7,7 +7,7 @@ import { PGlite } from "npm:@electric-sql/pglite@0.5.8";
 type Row = Record<string, any>;
 const here = (p: string) => new URL(p, import.meta.url);
 const lf = (s: string) => s.replace(/\r\n/g, "\n");
-const MIG = lf(await Deno.readTextFile(Deno.args[0] ?? here("../../../migrations/20261203185712_unwatched_signal_watchdog.sql")));
+const MIG = lf(await Deno.readTextFile(Deno.args[0] ?? here("../../../migrations/20261203190045_unwatched_signal_watchdog.sql")));
 let failures = 0;
 const ok = (c: boolean, m: string, extra?: unknown) => {
   if (!c) { failures++; console.log("FAIL " + m, extra === undefined ? "" : JSON.stringify(extra)); } else console.log("ok   " + m);
@@ -33,6 +33,11 @@ create table public.test_outbox (id bigserial primary key, url text, body jsonb,
 create function public.ops_net_post(p_url text, p_body jsonb, p_headers jsonb default '{}'::jsonb, p_purpose text default null,
   p_timeout_ms int default 5000) returns bigint language sql as $$
   insert into public.test_outbox (url, body, purpose) values (p_url, p_body, p_purpose) returning id $$;
+-- live ops_redact_secrets (2026-12-03); backslashes doubled for the JS template literal
+create function public.ops_redact_secrets(p_text text) returns text language sql immutable as $$
+  select regexp_replace(coalesce(p_text, ''),
+    '(bot[0-9]+:[A-Za-z0-9_-]{20,}|[Bb]earer\\s+[A-Za-z0-9._-]{20,}|eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.?[A-Za-z0-9_-]*|[A-Fa-f0-9]{40,})',
+    '<redacted>', 'g') $$;
 insert into platform_settings values ('telegram', '{"bot_token":"T"}');
 insert into profiles values ('a0000000-0000-4000-8000-000000000001', 111), ('a0000000-0000-4000-8000-000000000002', 222),
   ('a0000000-0000-4000-8000-000000000003', null);
@@ -68,7 +73,8 @@ ok(await outbox() === 0, "self-test sent nothing");
 for (const [a, exp] of [["badge_dm_failed", true], ["support_agent_row_failed", true], ["membership_gate_indeterminate", true],
   ["grade_card_stale_pending", true], ["badge_dm_sent", false], ["hw_capture_loss_watchdog_ALARM", false],
   ["unwatched_signal_alerted", false], ["client_error_report", false], ["question_triage_run", false],
-  ["challenge_xp_reconciled", false], ["ops_health_router_crashed", true]] as Array<[string, boolean]>) {
+  ["challenge_xp_reconciled", false], ["ops_health_router_crashed", true], ["support_lost_heal", false],
+  ["orphan_rows_removed", false], ["stale_cards_backfilled", false]] as Array<[string, boolean]>) {
   ok((await one(`select public.ops_is_failure_signal($1) v`, [a])).v === exp, `ops_is_failure_signal(${a}) = ${exp}`);
 }
 
@@ -125,6 +131,28 @@ ok(!!st.installed_at && st.checked_at && st.candidates !== undefined, "state kee
 await db.exec(`update ops_signal_registry set ceiling_24h = 99 where action = 'badge_dm_failed'`);
 await db.exec(MIG);
 ok((await one(`select ceiling_24h c from ops_signal_registry where action = 'badge_dm_failed'`)).c === 99, "replay keeps registry edits");
+
+// 9. secrets in details never reach Telegram
+await add("token_leak_failed", 30, '{"error":"POST https://tg.invalid/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ/sendMessage failed"}');
+r = await run(30);
+const leak = (await one(`select body->>'text' t from test_outbox order by id desc limit 1`)).t as string;
+ok(leak.includes("token_leak_failed") && leak.includes("<redacted>") && !leak.includes("AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ"), "bot token redacted in the DM", leak);
+
+// 10. more than 12 signals: only the 12 shown are marked alerted; the rest alert on the next run
+for (let i = 0; i < 15; i++) await add(`burst_${String(i).padStart(2, "0")}_failed`, 31);
+r = await run(31.5);
+ok(r.candidates === 15, "15 candidates", r.candidates);
+const marked = Number((await one(`select count(*) n from admin_actions where action = 'unwatched_signal_alerted' and details->>'signal' like 'burst_%'`)).n);
+ok(marked === 12, "only the 12 shown are marked alerted", marked);
+r = await run(32.5, true);
+ok(r.candidates === 3, "the 3 not shown are still due", r.candidates);
+
+// 11. no admin reachable: state says dm_gap instead of staying silent
+await db.exec(`delete from user_roles`);
+await add("orphan_gap_failed", 33);
+r = await run(33.5);
+ok(r.dm_attempted === 0 && r.dm_gap === true, "dm_gap recorded when nobody can be DMed", r);
+ok(((await one(`select value v from app_settings where key = 'unwatched_signal_watchdog_state'`)).v as Row).dm_gap === true, "dm_gap in state");
 
 console.log(failures ? `\n${failures} FAILED` : "\nALL OK");
 if (failures) Deno.exit(1);

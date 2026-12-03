@@ -42,10 +42,10 @@ create or replace function public.ops_is_failure_signal(p_action text)
 returns boolean
 language sql
 immutable
-set search_path = public, pg_temp
 as $fn$
+  -- no `set search_path`: the body uses only built-in operators, and the clause would stop inlining (per-row call)
   select coalesce(p_action, '') ~* '(fail|error|conflict|refus|denied|unreachable|breach|stale|missing|alarm|interrupt|indetermin|lost|timeout|invalid|unknown|not_linked|stuck|orphan|skipped|crash)'
-     and coalesce(p_action, '') !~* '(_alarm|_alert|_alerted|_report|_run|_reconciled)$'
+     and coalesce(p_action, '') !~* '(_alarm|_alert|_alerted|_report|_run|_reconciled|_heal|_healed|_resolved|_cleared|_removed|_backfilled)$'
 $fn$;
 revoke execute on function public.ops_is_failure_signal(text) from public, anon, authenticated;
 grant execute on function public.ops_is_failure_signal(text) to service_role;
@@ -119,6 +119,7 @@ declare
   _admin record;
   _dm int := 0;
   _list jsonb;
+  _dm_gap boolean := false;
 begin
   select value into _state from public.app_settings where key = 'unwatched_signal_watchdog_state';
   _installed := coalesce((_state->>'installed_at')::timestamptz, p_at - interval '24 hours');
@@ -141,7 +142,8 @@ begin
          and public.ops_is_failure_signal(a.action)
     ), agg as (
       select s.action, count(*)::int as n, max(s.created_at) as last_at,
-             (array_agg(left(s.details::text, 140) order by s.created_at desc))[1] as sample
+             -- redact BEFORE truncating (a cut token would escape the pattern): samples go to Telegram
+             (array_agg(left(public.ops_redact_secrets(left(s.details::text, 600)), 140) order by s.created_at desc))[1] as sample
         from s group by s.action
     )
     select agg.action, agg.n, agg.last_at, agg.sample,
@@ -187,7 +189,7 @@ begin
       for _admin in
         select distinct p.telegram_id from public.profiles p
           join public.user_roles ro on ro.user_id = p.id and ro.role in ('admin', 'superadmin')
-         where p.telegram_id is not null limit 3
+         where p.telegram_id is not null order by p.telegram_id limit 3
       loop
         begin
           perform public.ops_net_post(
@@ -201,18 +203,23 @@ begin
       end loop;
     end if;
     if _dm > 0 then
+      -- only the signals the DM showed are marked alerted; the rest stay due for the next run
       insert into public.admin_actions (actor_user_id, action, details, created_at)
       select null, 'unwatched_signal_alerted',
              jsonb_build_object('signal', x.action, 'n', x.n, 'kind', x.kind, 'last_at', x.last_at, 'at', p_at), p_at
-        from pg_temp._sig x;
+        from (select * from pg_temp._sig order by (kind = 'unregistered') desc, n desc limit 12) x;
+    else
+      _dm_gap := true;  -- graceful is not silent: no token / no admin with a Telegram id / every send threw
     end if;
   end if;
 
   insert into public.app_settings (key, value)
   values ('unwatched_signal_watchdog_state', coalesce(_state, '{}'::jsonb) || jsonb_build_object(
-    'installed_at', _installed, 'candidates', _found, 'signals', _list, 'dm_attempted', _dm, 'checked_at', p_at))
+    'installed_at', _installed, 'candidates', _found, 'signals', _list, 'dm_attempted', _dm, 'dm_gap', _dm_gap,
+    'checked_at', p_at))
   on conflict (key) do update set value = excluded.value;
-  return jsonb_build_object('candidates', _found, 'signals', _list, 'dm_attempted', _dm, 'checked_at', p_at);
+  return jsonb_build_object('candidates', _found, 'signals', _list, 'dm_attempted', _dm, 'dm_gap', _dm_gap,
+                            'checked_at', p_at);
 end
 $fn$;
 
