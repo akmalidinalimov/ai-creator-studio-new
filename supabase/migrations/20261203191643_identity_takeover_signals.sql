@@ -4,15 +4,14 @@
 --     Nothing in the web app calls it, so ANY attempt is worth a look (probing for the removed @username fallback).
 --   • username_identity_refused — admin-create-students refused a row: archived holder, or (new) the stored @ /
 --     placeholder email belongs to the @'s previous owner, linked to another Telegram account. The admin sees why.
---   • username_link_refused — now also written for staff profiles the bot refuses to link by @ (admin profile, or a
---     teacher who is not in any of their groups' chats); still watched by username_link_stuck_watchdog.
+--   • staff_username_link_refused — the bot refused to link a STAFF profile (teacher/admin) by @username: staff are
+--     linked only by Telegram id now. 'alert': an admin must link the real person (details carry the claimer's id)
+--     — or it was an impostor. One row per profile+claimer per day (logHealthOnce).
 insert into public.ops_signal_registry (action, verdict, watched_by, ceiling_24h, note) values
   ('telegram_web_login_refused', 'alert', null, 0,
    'telegram-auth web widget login for a Telegram id with no linked profile. The endpoint is unused by the app: any hit may be probing.'),
   ('username_identity_refused', 'expected', null, 10,
-   'admin-create-students refused a row (archived holder / stale @ or email of another Telegram account); the admin sees the reason.')
+   'admin-create-students refused a row (archived holder / stale @ or email of another Telegram account / an automatic caller reaching an unlinked staff profile by @); the admin sees the reason.'),
+  ('staff_username_link_refused', 'alert', null, 0,
+   'bot refused to link a staff profile by @username (staff link only by Telegram id). Admin: link the real person by Telegram id, or it was an impostor.')
 on conflict (action) do nothing;
-
-update public.ops_signal_registry
-   set note = note || ' Since 2026-12-03 also staff refusals (details.staff = true).', updated_at = now()
- where action = 'username_link_refused' and note not like '%staff refusals%';

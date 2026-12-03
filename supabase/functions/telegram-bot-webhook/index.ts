@@ -88,7 +88,7 @@ import {
 } from "./task-cards.ts";
 import { consumeClosedPending, type ClosedBotDeps, refuseClosedTask, refuseClosedTopicPost } from "./course-closed-bot.ts";
 import { closedCourseFor, courseClosedText } from "../_shared/course-closed.ts";
-import { decideStaffUsernameLink, type StaffLinkDecision } from "./staff-link.ts";
+import { isStaffProfile, linkedOne } from "./staff-link.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -2464,54 +2464,26 @@ async function membershipCheckCached(admin: any, tgId: number): Promise<Membersh
 
 // GATE for first-time username-based account linking (bot commands AND website login):
 // usernames are not owned — anyone can rename to a pre-created profile's username and claim
-// the account. Staff profiles used to bypass this gate entirely (2026-12-03 audit, F1): now an admin
-// profile is never linked by username, and a teacher only from the chat of a group they teach
-// (staff-link.ts). Refusals are audited (DB-visible). Returns false when linking must be refused.
+// the account. STAFF profiles are never linked by @ (staff-link.ts; they used to skip this gate
+// entirely — 2026-12-03 audit, F1); students pass the cached member gate. Refusals are DB-visible.
 async function usernameLinkAllowed(admin: any, profile: any, tgId: number): Promise<boolean> {
-  let staff: StaffLinkDecision;
+  let roles: string[];
   try {
-    staff = await decideStaffUsernameLink({
-      roles: async () => {
-        const { data, error } = await admin.from("user_roles").select("role").eq("user_id", profile.id);
-        if (error) throw error;
-        return (data || []).map((r: any) => String(r.role));
-      },
-      teachingGroupUrls: async () => {
-        const [g, gt] = await Promise.all([
-          admin.from("groups").select("id").eq("teacher_id", profile.id),
-          admin.from("group_teachers").select("group_id").eq("teacher_id", profile.id),
-        ]);
-        const ids = [...new Set([...(g.data || []).map((r: any) => r.id), ...(gt.data || []).map((r: any) => r.group_id)])];
-        if (!ids.length) return [];
-        const { data } = await admin.from("groups").select("homework_topic_url, telegram_group_url").in("id", ids);
-        return (data || []).flatMap((r: any) => [r.homework_topic_url, r.telegram_group_url]);
-      },
-      isMember: async (chatId: string, id: number) => {
-        try {
-          const cm: any = await (await tgApi("getChatMember", { chat_id: Number(chatId), user_id: id })).json().catch(() => null);
-          if (!cm || cm.ok !== true) return null;
-          const st = cm.result?.status;
-          return st === "member" || st === "administrator" || st === "creator" ||
-            (st === "restricted" && cm.result?.is_member === true);
-        } catch (_e) { return null; }
-      },
-    }, tgId);
-  } catch (_e) {
-    staff = { kind: "refuse", reason: "indeterminate", chats: [] }; // roles unreadable: never a free pass
+    const { data, error } = await admin.from("user_roles").select("role").eq("user_id", profile.id);
+    if (error) throw error;
+    roles = (data || []).map((r: any) => String(r.role));
+  } catch (e) {
+    // unreadable roles: never a free pass, and never silent
+    await logHealthOnce(admin, "membership_gate_indeterminate", `roles:${profile.id}:${tgId}`,
+      { part: "username_link_roles", profile_id: profile.id, telegram_id: tgId, error: String((e as any)?.message || e).slice(0, 200) },
+      { source: "telegram-bot-webhook", targetUserId: profile.id });
+    return false;
   }
-  if (staff.kind === "allow") return true;
-  if (staff.kind === "refuse") {
-    console.warn("[telegram-auth] staff username-link REFUSED", { profile_id: profile.id, telegram_id: tgId, reason: staff.reason });
-    if (staff.reason !== "indeterminate") {
-      try {
-        await admin.from("admin_actions").insert({
-          actor_user_id: null, action: "username_link_refused", target_user_id: profile.id,
-          target_resource_type: "profile", target_resource_id: profile.id,
-          details: { telegram_id: tgId, telegram_username: profile.telegram_username || null, staff: true,
-                     reason: staff.reason, chats: staff.chats },
-        });
-      } catch (_e) { /* audit best-effort */ }
-    }
+  if (isStaffProfile(roles)) {
+    console.warn("[username-link] staff profile REFUSED (staff link only by Telegram id)", { profile_id: profile.id, telegram_id: tgId });
+    await logHealthOnce(admin, "staff_username_link_refused", `${profile.id}:${tgId}`,
+      { telegram_id: tgId, username: profile.telegram_username || null, roles: roles.join(",") },
+      { source: "telegram-bot-webhook", targetUserId: profile.id });
     return false;
   }
   const m = await membershipCheckCached(admin, tgId);
@@ -2848,11 +2820,14 @@ async function resolveProfileForTelegramUser(
     if (matchedBy === "telegram_username") {
       if (!(await usernameLinkAllowed(admin, profile, tgId))) return null;
     }
-    await admin
+    const { data: linkRows, error: linkErr } = await admin
       .from("profiles")
       .update({ telegram_id: tgId, updated_at: new Date().toISOString() })
       .eq("id", profile.id)
-      .is("telegram_id", null);
+      .is("telegram_id", null)
+      .select("id");
+    // 0 rows: another Telegram account linked this profile first — this one gets no profile (and no session)
+    if (!linkedOne(linkRows, linkErr)) return null;
     profile.telegram_id = tgId;
     console.log("[telegram-auth] backfilled telegram_id", { profile_id: profile.id, telegram_id: tgId, matched_by: matchedBy, source });
     try {
@@ -3442,7 +3417,13 @@ async function handleStartLogin(admin: any, msg: any, token: string, locale: Loc
       });
       return;
     }
-    await admin.from("profiles").update({ telegram_id: tgId, updated_at: new Date().toISOString() }).eq("id", profile.id).is("telegram_id", null);
+    const { data: linkRows, error: linkErr } = await admin.from("profiles")
+      .update({ telegram_id: tgId, updated_at: new Date().toISOString() }).eq("id", profile.id).is("telegram_id", null).select("id");
+    if (!linkedOne(linkRows, linkErr)) {
+      // another Telegram account linked this profile first: no magic link for the loser of the race
+      await sendMessage(chatId, t.notRegistered ?? "❌");
+      return;
+    }
     profile.telegram_id = tgId;
     console.log("[telegram-auth] backfilled telegram_id", { profile_id: profile.id, telegram_id: tgId, matched_by: matchedBy, source: "bot" });
     try {

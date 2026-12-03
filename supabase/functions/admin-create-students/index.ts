@@ -457,6 +457,7 @@ Deno.serve(async (req) => {
       let reusedIdentity: InboxIdentity | null = null;
       // the Telegram account the inbox saw using this @ when no profile holds it ("unheld"); null otherwise
       let inboxTelegramId: number | null = null;
+      let matchedByStoredUsername = false;
       if (!existingId) {
         const idv = decideUsernameIdentity(tgIdNum, tgUserNorm, identityLookup.byUsername);
         if (tgIdNum === undefined) inboxTelegramId = knownTelegramId(undefined, idv);
@@ -517,7 +518,7 @@ Deno.serve(async (req) => {
           });
           continue;
         }
-        if (e2) { existingId = (e2 as any).id; existingGroupId = (e2 as any).group_id || null; existingTgUsername = (e2 as any).telegram_username ?? null; existingTgId = (e2 as any).telegram_id ?? null; }
+        if (e2) { existingId = (e2 as any).id; existingGroupId = (e2 as any).group_id || null; existingTgUsername = (e2 as any).telegram_username ?? null; existingTgId = (e2 as any).telegram_id ?? null; matchedByStoredUsername = true; }
       }
       // Soft re-import dedupe by (lower(name), lower(last_name)) — ONLY when CSV row has
       // NEITHER telegram_user_id NOR telegram_username. Otherwise different real people sharing
@@ -542,6 +543,23 @@ Deno.serve(async (req) => {
         const roleSet = new Set<string>((existingRoles || []).map((r: any) => r.role));
         const isExistingTeacher = roleSet.has("teacher");
         const incomingRole = s.role || "student";
+
+        // 2026-12-03 audit: an automatic caller (bot auto-register, intake, sheet sync) that reached a STAFF profile
+        // with no Telegram id only through its stored @username must not link it — that is how a squatter on a
+        // teacher's/admin's stale @ would be handed the account (the bot itself never links staff by @). Admins link
+        // staff by Telegram id.
+        if (isSystem && matchedByStoredUsername && (existingTgId === null || String(existingTgId).trim() === "") &&
+            (roleSet.has("admin") || roleSet.has("superadmin") || roleSet.has("teacher"))) {
+          const err = "Bu @username xodim (ustoz/admin) profiliga tegishli; xodim faqat Telegram ID orqali ulanadi. Hech narsa o'zgartirilmadi.";
+          results.push({ email, status: "identity_conflict", error: err, row_index, identifier_used });
+          auditLog(row_index, identifier_used, "staff_username_claim_refused");
+          await logAdminAction(admin, actorId, "username_identity_refused", {
+            target_user_id: existingId, target_resource_type: "profile", target_resource_id: existingId,
+            details: { reason: "system_caller_staff_username", username: tgUserNorm, incoming_telegram_id: tgIdNum ?? null,
+                       roles: [...roleSet].join(","), caller: "system", request_id: requestId },
+          });
+          continue;
+        }
 
         // 2026-12-01 (owner): one person may be a student in one course and a teacher in another. A signed-in admin's own
         // add (not a CSV list, not a system caller) ADDS the second role and keeps the first (migration 20261201193808).
@@ -733,13 +751,18 @@ Deno.serve(async (req) => {
             // 2026-12-03 audit (F5): the placeholder email is made from the @username, so it finds the @'s previous
             // owner just like a stale username does. Linked to another Telegram account = someone else: refuse.
             const knownTg = tgIdNum ?? inboxTelegramId;
-            if (fstate && belongsToSomeoneElse(knownTg, (fstate as any).telegram_id)) {
+            let staffUnlinked = false;
+            if (isSystem && fstate && ((fstate as any).telegram_id === null || (fstate as any).telegram_id === undefined)) {
+              const { data: fr } = await admin.from("user_roles").select("role").eq("user_id", foundId);
+              staffUnlinked = (fr || []).some((r: any) => ["admin", "superadmin", "teacher"].includes(r.role));
+            }
+            if (fstate && (staffUnlinked || belongsToSomeoneElse(knownTg, (fstate as any).telegram_id))) {
               const err = "Bu email/username boshqa Telegram hisobiga ulangan profilga tegishli. Hech narsa o'zgartirilmadi.";
               results.push({ email, status: "identity_conflict", error: err, row_index, identifier_used });
               auditLog(row_index, identifier_used, "identity_conflict_email_collision");
               await logAdminAction(admin, actorId, "username_identity_refused", {
                 target_user_id: foundId, target_resource_type: "profile", target_resource_id: foundId,
-                details: { reason: "email_collision_other_telegram", email, username: tgUserNorm || null, known_telegram_id: knownTg,
+                details: { reason: staffUnlinked ? "system_caller_staff_email" : "email_collision_other_telegram", email, username: tgUserNorm || null, known_telegram_id: knownTg,
                            holder_telegram_id: (fstate as any).telegram_id, role: s.role || "student",
                            caller: isSystem ? "system" : "admin", request_id: requestId },
               });

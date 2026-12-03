@@ -1,7 +1,8 @@
 // Telegram Login Widget callback. Verifies HMAC, finds the profile linked to this Telegram id (never by @username),
 // then issues a magic link and redirects the user to it (signing them in).
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { logHealthOnce } from "../_shared/edge.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -27,7 +28,8 @@ function verify(payload: TgPayload, botToken: string): boolean {
     .join("\n");
   const secret = createHash("sha256").update(botToken).digest();
   const computed = createHmac("sha256", secret).update(dataCheckString).digest("hex");
-  return computed === hash;
+  const a = new TextEncoder().encode(computed), b = new TextEncoder().encode(String(hash || ""));
+  return a.length === b.length && timingSafeEqual(a, b); // constant-time
 }
 
 Deno.serve(async (req) => {
@@ -68,12 +70,9 @@ Deno.serve(async (req) => {
     const { data: profile } = await admin.from("profiles").select("id, email, telegram_id, telegram_username, status")
       .eq("telegram_id", tg.id).maybeSingle();
     if (!profile || (profile.status && profile.status !== "active")) {
-      try {
-        await admin.from("admin_actions").insert({
-          actor_user_id: null, action: "telegram_web_login_refused",
-          details: { telegram_id: tg.id, telegram_username: tg.username || null, archived: !!profile, source: "telegram-auth" },
-        });
-      } catch (_e) { /* audit best-effort */ }
+      // one row per Telegram id per day: a signed widget payload is replayable for 24 h
+      await logHealthOnce(admin, "telegram_web_login_refused", String(tg.id),
+        { telegram_id: tg.id, telegram_username: tg.username || null, archived: !!profile }, { source: "telegram-auth" });
       return new Response(JSON.stringify({ error: "Bu Telegram hisobi hali platformaga ulanmagan. Botga /start yozing yoki adminga murojaat qiling." }), { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
     if (tg.username && (profile.telegram_username || "").toLowerCase() !== tg.username.toLowerCase()) {
@@ -84,7 +83,8 @@ Deno.serve(async (req) => {
     const { data: linkData, error: linkErr } = await admin.auth.admin.generateLink({
       type: "magiclink",
       email: profile.email,
-      options: { redirectTo: payload.redirectTo || `${new URL(req.url).origin}/dashboard` },
+      // fixed landing page: a caller-chosen redirectTo is not honoured (nothing in the app calls this function)
+      options: { redirectTo: `${(Deno.env.get("SITE_URL") || "https://aicreator.academy").replace(/\/$/, "")}/dashboard` },
     });
     if (linkErr) {
       return new Response(JSON.stringify({ error: linkErr.message }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
