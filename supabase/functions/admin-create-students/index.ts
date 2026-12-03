@@ -539,7 +539,13 @@ Deno.serve(async (req) => {
       }
       if (existingId) {
         // v3.14.35: enforce role exclusivity & duplicate-in-group BEFORE any mutation.
-        const { data: existingRoles } = await admin.from("user_roles").select("role").eq("user_id", existingId);
+        const { data: existingRoles, error: existingRolesErr } = await admin.from("user_roles").select("role").eq("user_id", existingId);
+        if (existingRolesErr && isSystem && matchedByStoredUsername) {
+          // fail closed: without the roles the staff refusal below cannot fire for an @-matched profile
+          results.push({ email, status: "error", error: "roles unreadable; nothing changed", row_index, identifier_used });
+          auditLog(row_index, identifier_used, "failed", "roles_read_failed");
+          continue;
+        }
         const roleSet = new Set<string>((existingRoles || []).map((r: any) => r.role));
         const isExistingTeacher = roleSet.has("teacher");
         const incomingRole = s.role || "student";
@@ -753,8 +759,9 @@ Deno.serve(async (req) => {
             const knownTg = tgIdNum ?? inboxTelegramId;
             let staffUnlinked = false;
             if (isSystem && fstate && ((fstate as any).telegram_id === null || (fstate as any).telegram_id === undefined)) {
-              const { data: fr } = await admin.from("user_roles").select("role").eq("user_id", foundId);
-              staffUnlinked = (fr || []).some((r: any) => ["admin", "superadmin", "teacher"].includes(r.role));
+              const { data: fr, error: frErr } = await admin.from("user_roles").select("role").eq("user_id", foundId);
+              // unreadable roles: treat as staff (refuse) — never link an unknown-role profile for an automatic caller
+              staffUnlinked = !!frErr || (fr || []).some((r: any) => ["admin", "superadmin", "teacher"].includes(r.role));
             }
             if (fstate && (staffUnlinked || belongsToSomeoneElse(knownTg, (fstate as any).telegram_id))) {
               const err = "Bu email/username boshqa Telegram hisobiga ulangan profilga tegishli. Hech narsa o'zgartirilmadi.";

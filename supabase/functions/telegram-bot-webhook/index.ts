@@ -3421,7 +3421,7 @@ async function handleStartLogin(admin: any, msg: any, token: string, locale: Loc
       .update({ telegram_id: tgId, updated_at: new Date().toISOString() }).eq("id", profile.id).is("telegram_id", null).select("id");
     if (!linkedOne(linkRows, linkErr)) {
       // another Telegram account linked this profile first: no magic link for the loser of the race
-      await sendMessage(chatId, t.notRegistered ?? "❌");
+      await sendMessage(chatId, t.notRegistered);
       return;
     }
     profile.telegram_id = tgId;
