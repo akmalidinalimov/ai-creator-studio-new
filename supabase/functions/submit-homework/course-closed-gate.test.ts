@@ -52,8 +52,11 @@ Deno.test("courseClosedGate: a 7.0 task (or an unknown one) goes on untouched", 
   assertEquals(f.inserted.length, 0);
 });
 
-Deno.test("wiring: index.ts runs the gate right after the id check, before every other read, post or write", async () => {
-  const src = (await Deno.readTextFile(new URL("./index.ts", import.meta.url))).replace(/\r\n/g, "\n");
+// Reads index.ts, so it needs --allow-read (`deno test -A`); CI's plain `deno test` skips it (ignored, visible).
+const INDEX = new URL("./index.ts", import.meta.url);
+const CAN_READ = Deno.permissions.querySync({ name: "read", path: INDEX }).state === "granted";
+Deno.test({ name: "wiring: index.ts runs the gate right after the id check, before every other read, post or write", ignore: !CAN_READ }, async () => {
+  const src = (await Deno.readTextFile(INDEX)).replace(/\r\n/g, "\n");
   const at = (s: string) => { const i = src.indexOf(s); assert(i >= 0, `"${s}" present`); return i; };
   const gate = at("await courseClosedGate(admin, userId, assignmentId");
   assert(at('return json({ error: "invalid_assignment_id" }, 400);') < gate, "after the id is validated");

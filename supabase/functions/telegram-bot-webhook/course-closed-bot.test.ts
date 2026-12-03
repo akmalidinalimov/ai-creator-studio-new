@@ -183,7 +183,10 @@ Deno.test("consumeClosedPending: a held 6.0 picker post is consumed with the sen
 });
 
 // ── wiring: every homework entry point of index.ts goes through these, at the right place ──
-const SRC = (await Deno.readTextFile(new URL("./index.ts", import.meta.url))).replace(/\r\n/g, "\n");
+// Reads index.ts, so it needs --allow-read (`deno test -A`); CI's plain `deno test` skips these four (ignored, visible).
+const INDEX = new URL("./index.ts", import.meta.url);
+const CAN_READ = Deno.permissions.querySync({ name: "read", path: INDEX }).state === "granted";
+const SRC = CAN_READ ? (await Deno.readTextFile(INDEX)).replace(/\r\n/g, "\n") : "";
 const fnBody = (name: string): string => {
   const start = SRC.indexOf(`async function ${name}(`);
   assert(start >= 0, `${name} exists`);
@@ -197,7 +200,7 @@ const before = (body: string, a: string, b: string, what: string) => {
   assert(i < j, `${what}: "${a}" runs before "${b}"`);
 };
 
-Deno.test("wiring: the DM buttons (hw:mod, hw:start, hw:resub_ask, hw:resub_yes) all pass refuseClosedTask first", () => {
+Deno.test({ name: "wiring: the DM buttons (hw:mod, hw:start, hw:resub_ask, hw:resub_yes) all pass refuseClosedTask first", ignore: !CAN_READ }, () => {
   const guard = fnBody("refuseOtherCourseTask");
   before(guard, "refuseClosedTask(closedDeps(admin)", "otherCourseTask(admin", "refuseOtherCourseTask");
   before(fnBody("startHomeworkIntent"), "refuseOtherCourseTask(", "bot_homework_intents", "hw:start opens no intent for a closed course");
@@ -208,7 +211,7 @@ Deno.test("wiring: the DM buttons (hw:mod, hw:start, hw:resub_ask, hw:resub_yes)
   before(resub, "refuseOtherCourseTask(", 'rpc("start_homework_resubmission"', "hw:resub_yes refuses before reopening the grade");
 });
 
-Deno.test("wiring: the topic post (direct / picker / require_intent / auto) and an explicit intent are refused before anything", () => {
+Deno.test({ name: "wiring: the topic post (direct / picker / require_intent / auto) and an explicit intent are refused before anything", ignore: !CAN_READ }, () => {
   const h = fnBody("handleGroupTopicMessage");
   before(h, 'path: "topic_intent"', "if (!intent) {", "the intent gate runs before the direct-post branch");
   before(h, "handleForeignTopicPost(admin, profile, grp", 'path: "topic_post"', "the chat guard decides the topic first");
@@ -218,7 +221,7 @@ Deno.test("wiring: the topic post (direct / picker / require_intent / auto) and 
   before(fnBody("autoRegisterProvisionalPoster"), 'path: "topic_autoreg"', "registerProvisionalViaEngine(", "nobody registered for a closed course");
 });
 
-Deno.test("wiring: held picker posts (tap and expiry sweep) are consumed before any filing", () => {
+Deno.test({ name: "wiring: held picker posts (tap and expiry sweep) are consumed before any filing", ignore: !CAN_READ }, () => {
   const fin = fnBody("finalizePendingPost");
   before(fin, "consumeClosedPending(", "Already-graded short-circuit", "finalize: closed first");
   before(fin, "consumeClosedPending(", 'from("homework_submissions").upsert(', "finalize: before the upsert");
@@ -227,7 +230,7 @@ Deno.test("wiring: held picker posts (tap and expiry sweep) are consumed before 
   assert(fnBody("sweepExpiredPendingPosts").includes("finalizePendingPost("), "the sweep goes through finalize");
 });
 
-Deno.test("wiring: the wrong-topic redirect never sends a student to a closed course's topic", () => {
+Deno.test({ name: "wiring: the wrong-topic redirect never sends a student to a closed course's topic", ignore: !CAN_READ }, () => {
   const f = fnBody("handleForeignTopicPost");
   before(f, "closedCourseFor(admin, { courseId: grp.course_id })", "pkWrongTopic(", "closed check before the redirect text");
 });
