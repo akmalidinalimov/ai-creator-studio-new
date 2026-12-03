@@ -91,10 +91,12 @@ function extForBlob(blob: Blob, originalName: string): string {
 
 // submit-homework returns stable string codes — map the ones a student can realistically hit to friendly
 // copy; anything unmapped falls back to a generic retry message rather than surfacing a raw code.
-function submitErrorMessage(code: string, t: TFunction): string {
+function submitErrorMessage(code: string, t: TFunction, courseTitle = ""): string {
   switch (code) {
     case "not_assignable":
       return t("homework.picker.errNotAssignable");
+    case "course_closed": // the task's course is finished (submit-homework/course-closed-gate.ts)
+      return t("homework.picker.errCourseClosed", { course: courseTitle || "—" });
     case "media_required":
     case "image_not_found":
     case "image_path_required":
@@ -317,9 +319,11 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
       }
       if (error) {
         let code = "";
+        let courseTitle = "";
         try {
           const j = await (error as any).context?.json?.();
           code = j?.error || "";
+          courseTitle = typeof j?.course_title === "string" ? j.course_title : "";
         } catch { /* body unreadable — generic message below */ }
         if (!resubmit && code === "already_graded") {
           setConfirmResubmitOpen(true); // selection stays intact
@@ -330,9 +334,10 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
         if (code === "topic_not_configured" || code === "no_group" || code === "telegram_post_failed") {
           setNeedTopicFallback(true);
         }
-        toast.error(submitErrorMessage(code, t));
-        // every refusal the student sees is DB-visible too (graceful is not silent)
-        if (code !== "already_graded") {
+        toast.error(submitErrorMessage(code, t, courseTitle));
+        // every refusal the student sees is DB-visible too (graceful is not silent). A closed course is already recorded
+        // server-side (admin_actions 'homework_refused_course_closed'), so it is not a client error.
+        if (code !== "already_graded" && code !== "course_closed") {
           reportClientError({ type: "other", message: `hw_submit_refused:${code || "unknown"}`, route: "/homework",
             extra: { assignment_id: assignment.assignment_id, kinds, bytes } });
         }

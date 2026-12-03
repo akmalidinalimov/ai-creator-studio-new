@@ -23,7 +23,7 @@ interface Submission {
 
 export function HomeworkSection({ lessonId }: Props) {
   const { user } = useAuth();
-  const { i18n } = useTranslation();
+  const { i18n, t } = useTranslation();
   const [isLast, setIsLast] = useState(false);
   const [parents, setParents] = useState<Assignment[]>([]);
   const [sapsByParent, setSapsByParent] = useState<Record<string, Assignment[]>>({});
@@ -170,7 +170,14 @@ export function HomeworkSection({ lessonId }: Props) {
                   const ok = window.confirm("Vazifani qayta topshirmoqchimisiz? Oldingi natija arxivlanadi.");
                   if (!ok) return;
                   const { error } = await supabase.rpc("start_homework_resubmission", { p_submission_id: s.id });
-                  if (error) { alert(error.message); return; }
+                  if (error) {
+                    // start_homework_resubmission refuses a task of a finished (unpublished) course: 'course_closed', the
+                    // course title in details (migration 20261203070143). Same sentence as the upload path.
+                    alert(error.message === "course_closed"
+                      ? t("homework.picker.errCourseClosed", { course: error.details || "—" })
+                      : error.message);
+                    return;
+                  }
                   setSubsByAssign((prev) => {
                     const m = { ...prev };
                     delete m[leaf.id];

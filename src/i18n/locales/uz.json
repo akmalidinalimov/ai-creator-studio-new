@@ -287,6 +287,7 @@
       "alreadyGradedBody": "Qayta yuborilsinmi? Eski baho arxivlanadi va yangi baholash kutiladi.",
       "resubmitConfirmCta": "Ha, qayta yuborish",
       "errNotAssignable": "Bu vazifa sizga mos emas. Sahifani yangilab ko'ring.",
+      "errCourseClosed": "«{{course}}» kursi yakunlangan — bu kurs uchun uyga vazifalar endi qabul qilinmaydi.",
       "errImageNotFound": "Rasm topilmadi. Qaytadan yuklashga harakat qiling.",
       "errAuth": "Sessiya muddati tugagan. Qaytadan kiring.",
       "errGeneric": "Xatolik yuz berdi. Qaytadan urinib ko'ring.",

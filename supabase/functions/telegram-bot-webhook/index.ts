@@ -86,6 +86,8 @@ import {
   type Locale as TaskLocale, parseTaskCardCb, refusalText, renderTaskCard, TASK_BODY_STATE,
   TASK_BODY_TTL_MS, taskCardTexts,
 } from "./task-cards.ts";
+import { consumeClosedPending, type ClosedBotDeps, refuseClosedTask, refuseClosedTopicPost } from "./course-closed-bot.ts";
+import { closedCourseFor, courseClosedText } from "../_shared/course-closed.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -1254,6 +1256,16 @@ function supportDeps(admin: any) {
     // ONLY an exact reply-keyboard label ends a pending free-text flow (2026-10-11): typedIntent here swallowed every
     // «❓ Yordam» description containing vazifa / dars / ball / kurs — 11 of 11 since 10-06, silently.
     isMenuButton: (text: string) => !!buttonTextToCommand(text) || isEscapeWord(text),
+  };
+}
+
+// Closed courses (course-closed-bot.ts, 2026-12-03): every sentence through sendTelegram, so a non-delivery is DB-visible.
+function closedDeps(admin: any): ClosedBotDeps {
+  return {
+    db: admin,
+    send: (chatId: number, text: string, extra?: Record<string, unknown>) =>
+      sendTelegram(BOT_TOKEN, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, ...(extra ?? {}) },
+        { admin, purpose: "hw_course_closed", recipientId: chatId }),
   };
 }
 
@@ -6336,11 +6348,16 @@ async function currentCourseScope(admin: any, userId: string): Promise<string[]>
 // hw:resub_yes) and the intent they open. Refuses only a PROVEN mismatch with currentCourseScope: a friendly
 // sentence in the student's language, never an error, and one DB-visible admin_actions row
 // ('stale_course_button_refused'). true = refused, stop.
+// CLOSED COURSES (2026-12-03) come first: a task of an unpublished course (5.0, 6.0) is refused with the closed-course
+// sentence and an admin_actions 'homework_refused_course_closed' row (course-closed-bot.ts refuseClosedTask), whether or
+// not the student has moved on. It is the permanent reason, so it wins over the previous-course one.
 async function refuseOtherCourseTask(
   admin: any, chatId: number | null, userId: string, locale: Locale, path: OtherCoursePath,
   ref: { moduleId?: string | null; assignmentId?: string | null },
   record = true, // false under admin impersonation (read-only view): an expected result, not a student's tap
 ): Promise<boolean> {
+  if (path !== "intent" && path !== "thm:mod" &&
+    await refuseClosedTask(closedDeps(admin), { chatId, userId, lang: locale, path, ref, record })) return true;
   const mismatch = await otherCourseTask(admin, userId, ref, (uid) => currentCourseScope(admin, uid));
   if (!mismatch) return false;
   if (record) {
@@ -6864,7 +6881,7 @@ async function finalizePendingPost(
   // student explicitly confirmed. Back-to-back different-homework posts each get their own
   // picker (the old 5-min post-finalize append window is gone — it hijacked the next post).
   action: "fresh" | "append" | "replace" = "fresh",
-): Promise<"created" | "appended" | "already_graded" | "asked" | "tier_locked" | "course_mismatch" | "error"> {
+): Promise<"created" | "appended" | "already_graded" | "asked" | "tier_locked" | "course_mismatch" | "course_closed" | "error"> {
   // Coordinates for the capture-drop signals below (plain reads of the row, so the catch can use them too).
   const dropAt = {
     chatId: Number(pending.telegram_chat_id), threadId: Number(pending.telegram_thread_id),
@@ -6900,6 +6917,13 @@ async function finalizePendingPost(
       .eq("id", pending.user_id).maybeSingle();
     const locale: Locale = normLocale(profile?.preferred_locale);
     const t = T[locale] as any;
+
+    // CLOSED COURSE (2026-12-03), first: a post held before its course closed is never filed (pick or sweep). It is
+    // consumed, its picker turns into the closed-course sentence, and one refusal row is written.
+    if (await consumeClosedPending(closedDeps(admin), pending, guessed ? "picker_sweep" : "picker", locale,
+      (html) => showNotFiledNote(admin, pending, html))) {
+      return "course_closed";
+    }
 
     // Already-graded short-circuit (same rule as the auto path).
     // On an EXPLICIT pick (guessed=false) do NOT consume the pending post: the student is told
@@ -7296,6 +7320,15 @@ async function autoRegisterProvisionalPoster(
         return null;
       }
     } catch (_e) { /* best-effort — proceed */ }
+
+    // CLOSED COURSE (2026-12-03): a member with no account posting in a closed course's homework topic is not
+    // registered (nothing is created). One sentence in the thread (15 min per sender), one refusal row.
+    if (await refuseClosedTopicPost(closedDeps(admin), {
+      ref: { courseId: grp.course_id }, path: "topic_autoreg",
+      who: { userId: null, tgId: Number(from.id), lang: normLocale(from.language_code) },
+      at: { chatId, threadId, messageId: msg.message_id, mediaGroupId: msg.media_group_id ? String(msg.media_group_id) : null },
+      extra: { group_id: grp.id },
+    })) return null;
 
     // Shared creation engine (also used by the DM /start membership path). It records its own failures.
     const reg = await registerProvisionalViaEngine(admin, from, grp, "homework_topic_post");
@@ -7825,9 +7858,11 @@ async function handleForeignTopicPost(
       .gte("sent_at", since).limit(1);
     if (!recentHint || !recentHint.length) {
       const loc0: Locale = normLocale(profile.preferred_locale);
+      // Their own group's course is closed (2026-12-03): do not send them to that topic, say the course has ended.
+      const ownClosed = grp.course_id ? await closedCourseFor(admin, { courseId: grp.course_id }) : null;
       await tgApi("sendMessage", {
         chat_id: chatId, message_thread_id: threadId, reply_to_message_id: messageId,
-        text: (T[loc0] as any).pkWrongTopic(grp.homework_topic_url),
+        text: ownClosed ? courseClosedText(loc0, ownClosed.title) : (T[loc0] as any).pkWrongTopic(grp.homework_topic_url),
         disable_web_page_preview: true,
       });
       await admin.from("notifications_log").insert({
@@ -7985,6 +8020,18 @@ async function handleGroupTopicMessage(admin: any, msg: any) {
       }
     }
 
+    // CLOSED COURSE on the explicit-intent path (2026-12-03): an intent opened before the course closed names a task of a
+    // closed course. Nothing is filed: the intent is dropped, the thread hears the closed-course sentence (rate-limited).
+    if (intent && await refuseClosedTopicPost(closedDeps(admin), {
+      ref: { moduleId: intent.module_id, assignmentId: intent.assignment_id }, path: "topic_intent",
+      who: { userId: profile.id, tgId: fromId ?? null, lang: profile.preferred_locale },
+      at: { chatId, threadId, messageId, mediaGroupId: msg.media_group_id ? String(msg.media_group_id) : null },
+      extra: { assignment_id: intent.assignment_id, group_id: intent.group_id ?? null },
+    })) {
+      if (intent.id) await admin.from("bot_homework_intents").delete().eq("id", intent.id);
+      return;
+    }
+
     // v3.14.40 AUTO-SYNTHESIS (restored 2026-07-07): students post their work
     // DIRECTLY in the homework topic — almost nobody presses 📤 Topshirish first
     // (of ~280 intents ever, ~all submissions came from direct posts). A prior
@@ -8041,6 +8088,16 @@ async function handleGroupTopicMessage(admin: any, msg: any) {
         await handleForeignTopicPost(admin, profile, grp, { chatId, threadId, messageId, fromId }, topicGroupIds);
         return;
       }
+
+      // CLOSED COURSE (2026-12-03), for every capture mode below (require_intent, picker, auto): the chat guard made this
+      // the student's own (or secondary) group's homework topic; if that group's course is closed, nothing is held or
+      // filed and nobody is DMed. The thread hears one sentence (rate-limited per student); the row is the record.
+      if (grp?.course_id && await refuseClosedTopicPost(closedDeps(admin), {
+        ref: { courseId: grp.course_id }, path: "topic_post",
+        who: { userId: profile.id, tgId: fromId ?? null, lang: profile.preferred_locale },
+        at: { chatId, threadId, messageId, mediaGroupId: msg.media_group_id ? String(msg.media_group_id) : null },
+        extra: { group_id: grp.id },
+      })) return;
 
       // ENFORCE-BOT-FLOW gate (course-scoped): if this student's course is configured for
       // "require_intent", a post NOT initiated via /vazifalar → 📤 Topshirish is not homework.
@@ -9249,6 +9306,10 @@ async function handleCallback(admin: any, cq: any) {
       }
     }
     if (!allowed) { await answerCallback(cq.id, t.pkNotYours); return; }
+    // CLOSED COURSE (2026-12-03): a picker opened before its course closed. Any tap consumes it with the sentence.
+    const closedPk = await consumeClosedPending(closedDeps(admin), pending, "picker", locale,
+      (html) => showNotFiledNote(admin, pending, html));
+    if (closedPk) { await answerCallback(cq.id, courseClosedText(locale, closedPk.title)); return; }
     // Keep an actively-used picker from being swept mid-tap.
     await admin.from("hw_pending_posts")
       .update({ expires_at: new Date(Date.now() + 5 * 60_000).toISOString() }).eq("id", pid);
@@ -9357,6 +9418,8 @@ async function handleCallback(admin: any, cq: any) {
         await answerCallback(cq.id, t.pkTierLocked);
       } else if (result === "course_mismatch") {
         await answerCallback(cq.id, t.hwOtherCourseTask); // PR-1: stale picker after a course move
+      } else if (result === "course_closed") {
+        await answerCallback(cq.id); // the picker itself now carries the closed-course sentence
       } else {
         await answerCallback(cq.id, "⚠️");
       }
