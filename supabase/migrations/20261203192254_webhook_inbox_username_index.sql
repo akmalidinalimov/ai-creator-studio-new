@@ -15,9 +15,8 @@
 -- A plain CREATE INDEX (the pipeline applies a file as one query, where CONCURRENTLY is not allowed) holds a SHARE
 -- lock on webhook_inbox while it builds — a few seconds of webhook inserts waiting, which Telegram tolerates. The
 -- lock_timeout makes it fail fast instead of queueing behind a long transaction (re-run with the deploy's `since`).
-set lock_timeout = '5s';
+set local lock_timeout = '5s';  -- same form as the applied 20261202042534 (the file runs as one implicit transaction)
 create index if not exists webhook_inbox_sender_recent_idx
   on public.webhook_inbox (received_at desc)
   include (from_username, from_user_id)
   where from_username is not null and from_user_id is not null;
-reset lock_timeout;
