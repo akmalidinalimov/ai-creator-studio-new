@@ -8,6 +8,7 @@
     "build": "vite build",
     "build:dev": "vite build --mode development",
     "lint": "eslint .",
+    "git:audit": "node scripts/git-local-audit.mjs",
     "lint:footguns": "eslint --config eslint.footguns.config.js src supabase/functions && node scripts/check-migration-grants.mjs && node scripts/check-foreign-refs.mjs",
     "preview": "vite preview",
     "test": "vitest run",
