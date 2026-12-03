@@ -168,7 +168,7 @@ Deno.test("one room failing does not stop the others; the run says partial", asy
 });
 
 Deno.test("roomsFromConfig: the 2026-12-03 config (kuratorlar_6 removed) never brings it back from the legacy keys", () => {
-  // live platform_settings.teacher_room after 20261203063946: rooms lost kuratorlar_6, the legacy top-level keys stayed
+  // live platform_settings.teacher_room after 20261203070143: rooms lost kuratorlar_6, the legacy top-level keys stayed
   const cfg = {
     rooms: [
       { key: "kuratorlar_7", title: "AI CREATORS CHALLENGE 7.0", chat_id: -1005621724187, challenge: true, thread_id: null,

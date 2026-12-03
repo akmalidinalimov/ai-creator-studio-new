@@ -1,10 +1,11 @@
-// PGlite end-to-end check of 20261203063946_retire_old_course_teachers.sql against the LIVE bodies of 2026-12-03
+// PGlite end-to-end check of 20261203070143_retire_old_course_teachers.sql against the LIVE bodies of 2026-12-03
 // (md5-asserted: def AND body). Not a *.test.ts on purpose (CI's `deno test supabase/functions/` must not fetch PGlite).
 //   deno run -A --node-modules-dir=none supabase/functions/_watchdogs/testing/retire-old-course-check.ts \
-//     supabase/migrations/20261203063946_retire_old_course_teachers.sql
+//     supabase/migrations/20261203070143_retire_old_course_teachers.sql
 //
 // Fidelity: retire-old-course.live-2026-12-03.sql is the production pg_get_functiondef of teacherless_homework_health,
-// hw_dm_health_stats and sync_primary_group_teacher (the groups -> group_teachers mirror trigger), byte for byte.
+// hw_dm_health_stats, sync_primary_group_teacher (the groups -> group_teachers mirror trigger) and
+// start_homework_resubmission, byte for byte. auth.uid()/auth.role() read the JWT claims as Supabase's do.
 // teacher_room_watchdog is rebuilt from teacher-room-check.schema.sql + 20261202042534 and asserted equal to prod.
 // The seed is the live assignment picture of 2026-12-03 (12 rows in 5.0 + 6.0; 7.0 and CLAUDE STUDIO as live).
 import { PGlite } from "npm:@electric-sql/pglite@0.5.8";
@@ -13,7 +14,7 @@ import { PGlite } from "npm:@electric-sql/pglite@0.5.8";
 type Row = Record<string, any>;
 const here = (p: string) => new URL(p, import.meta.url);
 const lf = (s: string) => s.replace(/\r\n/g, "\n"); // a Windows checkout is CRLF; production text is LF
-const MIG = lf(await Deno.readTextFile(Deno.args[0] ?? here("../../../migrations/20261203063946_retire_old_course_teachers.sql")));
+const MIG = lf(await Deno.readTextFile(Deno.args[0] ?? here("../../../migrations/20261203070143_retire_old_course_teachers.sql")));
 const SCHEMA = lf(await Deno.readTextFile(here("./retire-old-course-check.schema.sql")));
 const LIVE = lf(await Deno.readTextFile(here("./retire-old-course.live-2026-12-03.sql")));
 let failures = 0;
@@ -25,6 +26,7 @@ const PROD: Record<string, { def: string; body: string }> = {
   teacherless_homework_health: { def: "8c90be8204a2ee289295773595390a2f", body: "5f7f8aba355a6dfc6306c4c628d7623a" },
   hw_dm_health_stats:          { def: "997ca71c84c529c10c12c8a879ea3a57", body: "92e001618d5fdcd0a58d66ca7c83cd44" },
   sync_primary_group_teacher:  { def: "98b87d51a0b6d763306797ffcb02862e", body: "" },
+  start_homework_resubmission: { def: "81424db01afbf8004d7ec98394c7c598", body: "f33c751f965c6ba2daf5c59786b6817a" },
 };
 
 const C5 = "78011384-4024-49b0-b72d-b0b2e3a04ee8", C6 = "f502f631-2104-4834-b6c2-702cd3080e27";
@@ -41,10 +43,15 @@ const P = {
   GULI: "d6b4b8bc-c858-4e39-a905-558f72c2a388", RANO: "4a09af9e-ab51-4a2c-b94d-d44060bec987", AIS: "5592edd4-9bb2-4d77-8c16-63d491c2ba10",
   BAR: "e9d6b783-81a8-4655-97c8-2085aec051aa", NOO: "f0fa5234-6526-4f9a-879f-b587af25a448", AIC: "804de6cf-d61d-4a39-b32a-ff7a6d9a0596",
   ADM: "a0000000-0000-4000-8000-000000000001", S6: "56000000-0000-4000-8000-000000000006", S7: "57000000-0000-4000-8000-000000000007",
+  S8: "58000000-0000-4000-8000-000000000008", S9: "59000000-0000-4000-8000-000000000009", S10: "5a000000-0000-4000-8000-00000000000a",
 };
 const M6 = "6d000000-0000-4000-8000-000000000006", M7 = "7d000000-0000-4000-8000-000000000007";
 const A6 = "6a000000-0000-4000-8000-000000000006", A7 = "7a000000-0000-4000-8000-000000000007";
 const SUB6 = "6b000000-0000-4000-8000-000000000006", SUB7 = "7b000000-0000-4000-8000-000000000007";
+// SUB8: a 6.0 TASK by a student sitting in the published 7.0 group G74 (cross-course: stays counted)
+// SUB9: a 6.0 task by a group-less student (excluded: no group, closed task course)
+// SUB10: a 7.0 task by a group-less student (counted, key b:none)
+const SUB8 = "8b000000-0000-4000-8000-000000000008", SUB9 = "9b000000-0000-4000-8000-000000000009", SUB10 = "ab000000-0000-4000-8000-00000000000a";
 const ROOMS = [
   { key: "kuratorlar_6", title: null, chat_id: -1004449580466, challenge: true, thread_id: null, course_ids: [C6] },
   { key: "kuratorlar_7", title: "AI CREATORS CHALLENGE 7.0", chat_id: -1005621724187, challenge: true, thread_id: null, course_ids: [C7] },
@@ -69,7 +76,8 @@ async function freshDb(opts: { live?: string; seedExtra?: string } = {}): Promis
       ('${P.RANO}','Rano','Rano_suvonqulovna',105,null),('${P.AIS}','Aisha','aisha_ailab',106,null),
       ('${P.BAR}','Barno','AI_Barno',107,null),('${P.NOO}','Noora','ai_nooraaa',null,null),
       ('${P.AIC}','Ustoz','aicraftsmm_admin',109,null),('${P.ADM}','Admin','admin',9001,null),
-      ('${P.S6}','Stu6','stu6',6001,'${G.AC2}'),('${P.S7}','Stu7','stu7',7001,'${G.G74}');
+      ('${P.S6}','Stu6','stu6',6001,'${G.AC2}'),('${P.S7}','Stu7','stu7',7001,'${G.G74}'),
+      ('${P.S8}','Stu8','stu8',7008,'${G.G74}'),('${P.S9}','Stu9','stu9',6009,null),('${P.S10}','Stu10','stu10',7010,null);
     insert into user_roles (user_id, role) values ('${P.FER}','teacher'),('${P.GUL}','teacher'),('${P.NIG}','teacher'),
       ('${P.RANO}','student'),('${P.RANO}','teacher'),('${P.AIS}','teacher'),('${P.BAR}','teacher'),('${P.NOO}','teacher'),
       ('${P.AIC}','teacher'),('${P.ADM}','admin');
@@ -92,7 +100,10 @@ async function freshDb(opts: { live?: string; seedExtra?: string } = {}): Promis
     insert into homework_assignments values ('${A6}','${M6}'),('${A7}','${M7}');
     insert into homework_submissions (id, user_id, assignment_id, score, submitted_at, source) values
       ('${SUB6}','${P.S6}','${A6}',null,now() - interval '1 day','telegram_topic'),
-      ('${SUB7}','${P.S7}','${A7}',null,now() - interval '1 day','telegram_topic');
+      ('${SUB7}','${P.S7}','${A7}',null,now() - interval '1 day','telegram_topic'),
+      ('${SUB8}','${P.S8}','${A6}',null,now() - interval '1 day','telegram_topic'),
+      ('${SUB9}','${P.S9}','${A6}',null,now() - interval '1 day','telegram_topic'),
+      ('${SUB10}','${P.S10}','${A7}',null,now() - interval '1 day','telegram_topic');
     insert into platform_settings (key, value) values ('teacher_room', '${JSON.stringify(TEACHER_ROOM)}'::jsonb);
     -- a refused 6.0 post and a lost 7.0 post, each in the sender's own homework topic, an hour ago
     insert into webhook_inbox (update_type, from_user_id, chat_id, message_thread_id, message_id, received_at, raw_update) values
@@ -112,7 +123,19 @@ const roles = async (db: PGlite, id: string) =>
   (await one(db, `select coalesce(string_agg(role::text, ',' order by role::text), '') r from user_roles where user_id = $1`, [id])).r;
 const health = async (db: PGlite) => (await one(db, "select public.teacherless_homework_health() j")).j as Row;
 const hw = async (db: PGlite) => (await one(db, "select public.hw_dm_health_stats() j")).j as Row;
-const apply = async (db: PGlite) => { await db.exec(MIG); };
+// start_homework_resubmission called as a JWT user (claims set inside a transaction, like a PostgREST request)
+const resubAs = async (db: PGlite, claims: Row, sid: string): Promise<{ ok: boolean; msg: string; detail: string }> => {
+  try {
+    await db.transaction(async (tx) => {
+      await tx.query("select set_config('request.jwt.claims', $1, true)", [JSON.stringify(claims)]);
+      await tx.query("select public.start_homework_resubmission($1)", [sid]);
+    });
+    return { ok: true, msg: "", detail: "" };
+  } catch (e) {
+    const err = e as Row;
+    return { ok: false, msg: String(err.message), detail: String(err.detail ?? "") };
+  }
+};
 const applyErr = async (db: PGlite) => { try { await db.exec(MIG); return ""; } catch (e) { return String((e as Error).message); } };
 
 // ── A. the fixture is production ──
@@ -134,8 +157,10 @@ const applyErr = async (db: PGlite) => { try { await db.exec(MIG); return ""; } 
                    ('${P.S6}','homework_submission_dm_sent','homework_submission','${SUB6}','{"reason":"no_teacher"}'),
                    ('${P.S7}','homework_submission_dm_sent','homework_submission','${SUB7}','{"reason":"no_teacher"}');`);
   const h = await health(db);
-  ok(h.pending === 2 && h.no_teacher_events_24h === 2, "LIVE teacherless: the 6.0 submission and its event count (would alarm)", h);
+  ok(h.pending === 5 && h.no_teacher_events_24h === 2, "LIVE teacherless: every submission (6.0 ones too) and the 6.0 event count (would alarm)", h);
   ok((await hw(db)).uncaptured_24h === 2, "LIVE hw_dm_health_stats: a refused 6.0 post counts as uncaptured (verifier fails > 3)");
+  const r = await resubAs(db, { sub: P.S6, role: "authenticated" }, SUB6);
+  ok(r.ok, "LIVE start_homework_resubmission: a 6.0 student reopens a closed-course task (the web bypass)", r);
 }
 
 // ── C. the migration ──
@@ -169,14 +194,43 @@ const applyErr = async (db: PGlite) => { try { await db.exec(MIG); return ""; } 
   await db.exec(`insert into admin_actions (actor_user_id, action, target_resource_type, target_resource_id, details) values
     ('${P.S6}','homework_submission_dm_sent','homework_submission','${SUB6}','{"reason":"no_teacher"}'),
     ('${P.S7}','homework_submission_dm_sent','homework_submission','${SUB7}','{"reason":"no_teacher"}'),
+    ('${P.S8}','homework_submission_dm_sent','homework_submission','${SUB8}','{"reason":"no_teacher"}'),
+    ('${P.S9}','homework_submission_dm_sent','homework_submission','${SUB9}','{"reason":"no_teacher"}'),
     ('${P.S6}','homework_submission_dm_sent','homework_submission',null,'{"reason":"no_group"}');`);
   const h = await health(db);
-  ok(h.pending === 1 && h.no_teacher_events_24h === 1, "teacherless: 6.0 ignored in pending and ev; the 7.0 one still counts", h);
+  ok(h.pending === 3 && h.no_teacher_events_24h === 2,
+    "teacherless: closed-group (SUB6) and group-less closed-task (SUB9) ignored; 7.0, cross-course-in-7.0-group (SUB8) and group-less 7.0 (SUB10) count", h);
+  ok(JSON.stringify(h.keys) === JSON.stringify([`a:${G.G74}:unreachable_teacher`, `b:${G.G74}`, "b:none"].sort()),
+    "teacherless keys: no closed-course group, the 7.0 group and the group-less 7.0 one", h.keys);
   ok(h.no_group_events_24h === 1, "teacherless: an event without a submission still counts (never hidden)", h);
   ok(h.teacherless_groups === 1 && h.groups[0].name === "AC CHALLENGE 7.0 | 4-GURUH",
     "teacherless: the groups leg is unchanged (only the published unreachable group)", h.groups);
   ok(h.alarm === true, "teacherless: a real 7.0 problem still alarms");
   ok((await hw(db)).uncaptured_24h === 1, "hw_dm_health_stats: the refused 6.0 post is not 'uncaptured'; the lost 7.0 post is");
+
+  // start_homework_resubmission: the DB invariant
+  const r6 = await resubAs(db, { sub: P.S6, role: "authenticated" }, SUB6);
+  ok(!r6.ok && r6.msg === "course_closed" && r6.detail === "AI CREATORS CHALLENGE 6.0",
+    "resubmission: a student's closed-course task -> course_closed, the course title in DETAIL", r6);
+  const r8 = await resubAs(db, { sub: P.S8, role: "authenticated" }, SUB8);
+  ok(!r8.ok && r8.msg === "course_closed", "resubmission: the task's course decides (a 6.0 task in a 7.0 group is refused)", r8);
+  ok(await num(db, `select attempt_number n from homework_submissions where id = '${SUB6}'`) === 1, "resubmission: refused before any write");
+  ok((await resubAs(db, { sub: P.S7, role: "authenticated" }, SUB7)).ok, "resubmission: a 7.0 student goes on");
+  ok((await resubAs(db, { sub: P.ADM, role: "authenticated" }, SUB6)).ok, "resubmission: an admin may still reopen a closed-course task");
+  ok((await resubAs(db, { role: "service_role" }, SUB9)).ok, "resubmission: the service role (bot / edge, gated in code) goes on");
+  ok((await resubAs(db, { sub: P.S9, role: "anon" }, SUB6)).msg === "not_authorized", "resubmission: someone else's task is still not_authorized");
+
+  // the closed-course sentence is claimed atomically
+  const claim = (uid: string, bucket: string) => db.query(
+    "insert into notifications_log (user_id, notification_type, payload) values ($1, 'hw_course_closed_hint', jsonb_build_object('bucket', $2::text))",
+    [uid, bucket]);
+  await claim(P.S6, "1960");
+  let dup = "";
+  try { await claim(P.S6, "1960"); } catch (e) { dup = String((e as Row).code ?? (e as Error).message); }
+  ok(dup === "23505", "notifications_log: a second claim of the same (student, bucket) is a unique violation", dup);
+  await claim(P.S6, "1961"); await claim(P.S7, "1960");
+  await db.query("insert into notifications_log (user_id, notification_type, payload) values ($1, 'hw_wrong_topic_hint', '{}'), ($1, 'hw_wrong_topic_hint', '{}')", [P.S6]);
+  ok(true, "notifications_log: another bucket / student / notification type is unaffected");
 
   const nActs = await num(db, "select count(*) n from admin_actions");
   const r2 = await applyErr(db);
@@ -184,8 +238,8 @@ const applyErr = async (db: PGlite) => { try { await db.exec(MIG); return ""; } 
   ok(await num(db, "select count(*) n from admin_actions") === nActs, "replay writes no new audit row");
   ok(await assignments(db) === after && await roles(db, P.FER) === "student", "replay changes nothing");
   const marks = await one(db, `select count(*) filter (where prosrc like '%/* closed courses */%') n from pg_proc
-    where proname in ('teacherless_homework_health', 'hw_dm_health_stats')`);
-  ok(Number(marks.n) === 2, "both detectors carry the marker");
+    where proname in ('teacherless_homework_health', 'hw_dm_health_stats', 'start_homework_resubmission')`);
+  ok(Number(marks.n) === 3, "the two detectors and start_homework_resubmission carry the marker");
 }
 
 // ── D. fail closed ──
@@ -197,6 +251,10 @@ const drift: Array<[string, string, RegExp]> = [
   ["a username resolves elsewhere", `update profiles set telegram_username = 'nigorakm_old' where id = '${P.NIG}';`, /exactly 4 profiles/],
   ["the rooms drifted", `update platform_settings set value = jsonb_set(value, '{rooms}', (value->'rooms') - 2) where key = 'teacher_room';`, /rooms drifted/],
   ["the rooms are the legacy shape", `update platform_settings set value = value - 'rooms' where key = 'teacher_room';`, /not an array/],
+  ["6.0 is published again", `update courses set published = true where id = '${C6}';`, /still-published course/],
+  ["no open-course probe for the self-test", `delete from homework_submissions where id in ('${SUB7}','${SUB8}');`, /probe submission/],
+  ["start_homework_resubmission changed live", `create or replace function public.start_homework_resubmission(p_submission_id uuid)
+     returns homework_submissions language sql as $f$ select * from homework_submissions where id = p_submission_id $f$;`, /changed since it was reviewed/],
   ["teacherless changed live", `create or replace function public.teacherless_homework_health() returns jsonb language sql stable
      set search_path to 'public' as $f$ select '{}'::jsonb $f$;`, /changed since it was reviewed/],
 ];
@@ -206,6 +264,17 @@ for (const [what, sql, want] of drift) {
   const err = await applyErr(db);
   ok(want.test(err) && await assignments(db) === before && await roles(db, P.FER) === "teacher",
     `refused, nothing changed: ${what}`, err.slice(0, 160));
+}
+
+// ── D2. claims a racing album wrote before the index existed (functions deploy first) are de-duplicated, not fatal ──
+{
+  const db = await freshDb({ seedExtra: `insert into notifications_log (user_id, notification_type, payload, sent_at) values
+    ('${P.S6}','hw_course_closed_hint','{"bucket":"1960"}', now() - interval '2 minutes'),
+    ('${P.S6}','hw_course_closed_hint','{"bucket":"1960"}', now() - interval '1 minute'),
+    ('${P.S7}','hw_course_closed_hint','{"bucket":"1960"}', now());` });
+  const err = await applyErr(db);
+  ok(err === "" && await num(db, "select count(*) n from notifications_log where notification_type = 'hw_course_closed_hint'") === 2,
+    "pre-index duplicate claims: the earliest kept, the index built", err);
 }
 
 // ── E. teacher_room_watchdog (live body) stops expecting kuratorlar_6 ──

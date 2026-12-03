@@ -2,7 +2,7 @@
 // Run: deno test supabase/functions/_shared/course-closed.test.ts
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
-  claimCourseClosedHint, closedCourseFor, COURSE_CLOSED_ACTION, COURSE_CLOSED_HINT, courseClosedText, isCourseClosed,
+  claimCourseClosedHint, closedCourseFor, COURSE_CLOSED_ACTION, COURSE_CLOSED_HINT, courseClosedHintBucket, courseClosedText, isCourseClosed, normLang,
   recordCourseClosedRefusal,
 } from "./course-closed.ts";
 
@@ -28,6 +28,12 @@ export function fakeDb(tables: Record<string, Row[]>, opts: { errorOn?: string; 
       limit: () => q,
       maybeSingle: () => Promise.resolve({ data: err ? null : rows()[0] ?? null, error: err }),
       insert: (row: Row) => {
+        // the partial unique index notifications_log_course_closed_hint_bucket (user_id, payload->>'bucket')
+        if (table === "notifications_log" && row.notification_type === COURSE_CLOSED_HINT && row.payload?.bucket != null &&
+          (tables[table] ?? []).some((r) => r.notification_type === COURSE_CLOSED_HINT && r.user_id === row.user_id &&
+            r.payload?.bucket === row.payload.bucket)) {
+          return Promise.resolve({ error: { code: "23505", message: "duplicate key value violates unique constraint" } });
+        }
         inserted.push({ table, row });
         (tables[table] ??= []).push({ created_at: new Date().toISOString(), ...row });
         return Promise.resolve({ error: null });
@@ -134,4 +140,24 @@ Deno.test("claimCourseClosedHint: once per student per 15 minutes; a read error 
   assertEquals(await claimCourseClosedHint(f.db, "u2", t0 + 60_000), true); // per student
   assertEquals(await claimCourseClosedHint(f.db, "u1", t0 + 16 * 60_000), true);
   assertEquals(await claimCourseClosedHint(fakeDb({}, { errorOn: "notifications_log" }).db, "u1", t0), false);
+});
+
+Deno.test("claimCourseClosedHint is ATOMIC: a 10-photo album (10 concurrent claims) says it exactly once", async () => {
+  const f = fakeDb({ notifications_log: [] });
+  const t0 = Date.parse("2026-12-03T10:00:00Z");
+  // all ten reads resolve before any insert (the race a read-then-insert loses); the unique bucket decides
+  const got = await Promise.all(Array.from({ length: 10 }, (_, i) => claimCourseClosedHint(f.db, "u1", t0 + i)));
+  assertEquals(got.filter(Boolean).length, 1);
+  assertEquals(f.inserted.filter((i) => i.table === "notifications_log").length, 1);
+  assertEquals(f.inserted[0].row.payload, { bucket: courseClosedHintBucket(t0) });
+  // two different students in the same album second each get theirs
+  const g = await Promise.all([claimCourseClosedHint(f.db, "u2", t0), claimCourseClosedHint(f.db, "u3", t0)]);
+  assertEquals(g, [true, true]);
+});
+
+Deno.test("courseClosedText normalises the language like the bot (ru-RU, EN, unknown)", () => {
+  assert(courseClosedText("ru-RU", "X").startsWith("Курс «X»"));
+  assert(courseClosedText("EN", "X").startsWith("The «X»"));
+  assert(courseClosedText("de", "X").startsWith("«X» kursi"));
+  assertEquals(normLang(undefined), "uz");
 });

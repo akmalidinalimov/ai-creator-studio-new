@@ -31,6 +31,11 @@ function fakeDb(tables: Record<string, Row[]>) {
       limit: () => q,
       maybeSingle: () => Promise.resolve({ data: rows()[0] ?? null, error: null }),
       insert: (row: Row) => {
+        // the partial unique index notifications_log_course_closed_hint_bucket (user_id, payload->>'bucket')
+        if (table === "notifications_log" && row.payload?.bucket != null && (tables[table] ?? []).some((r) =>
+          r.notification_type === row.notification_type && r.user_id === row.user_id && r.payload?.bucket === row.payload.bucket)) {
+          return Promise.resolve({ error: { code: "23505", message: "duplicate key" } });
+        }
         inserted.push({ table, row });
         (tables[table] ??= []).push({ created_at: new Date().toISOString(), ...row });
         return Promise.resolve({ error: null });
@@ -116,6 +121,17 @@ Deno.test("refuseClosedTopicPost: nothing filed, one row per post (album = one),
   await post(700);
   assertEquals(sent.length, 2);
   assertEquals(refusals(f)[0].row.details.group_id, "g-ac2");
+});
+
+Deno.test("refuseClosedTopicPost: an album arriving as 10 CONCURRENT updates gets the sentence exactly once", async () => {
+  const f = world();
+  const { d, sent } = deps(f);
+  await Promise.all(Array.from({ length: 10 }, (_, i) => refuseClosedTopicPost(d, {
+    ref: { courseId: C6 }, path: "topic_post", who: { userId: "s-album", tgId: 6002, lang: "uz" },
+    at: { chatId: -1004390902020, threadId: 6, messageId: 800 + i, mediaGroupId: "alb-concurrent" },
+  })));
+  assertEquals(sent.length, 1);
+  assertEquals(f.inserted.filter((i) => i.table === "notifications_log").length, 1);
 });
 
 Deno.test("refuseClosedTopicPost: an open course is not touched (no read beyond the course, no row, no reply)", async () => {

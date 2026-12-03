@@ -80,13 +80,19 @@ export async function closedCourseFor(
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+/** The bot's normLocale: a Telegram language_code ("ru-RU", "EN") or a stored locale → uz | ru | en (uz default). */
+export function normLang(code: string | null | undefined): "uz" | "ru" | "en" {
+  const l = String(code ?? "").toLowerCase().slice(0, 2);
+  return l === "ru" ? "ru" : l === "en" ? "en" : "uz";
+}
+
 /**
  * The one sentence, in the student's language (uz default). Plain text unless `html` (for a parse_mode HTML send: the
  * title is escaped). Plain ASCII apostrophes only.
  */
 export function courseClosedText(lang: string | null | undefined, title: string, opts: { html?: boolean } = {}): string {
   const t = opts.html ? esc(title) : title;
-  switch (lang) {
+  switch (normLang(lang)) {
     case "ru":
       return `Курс «${t}» завершён — домашние задания по этому курсу больше не принимаются.`;
     case "en":
@@ -120,10 +126,19 @@ export async function recordCourseClosedRefusal(
     : await logHealth(db, COURSE_CLOSED_ACTION, details, hopts);
 }
 
+/** The 15-minute bucket of a claim: the unique key notifications_log_course_closed_hint_bucket is (user, bucket). */
+export function courseClosedHintBucket(nowMs: number): string {
+  return String(Math.floor(nowMs / COURSE_CLOSED_HINT_MS));
+}
+
 /**
- * The in-thread sentence is rate-limited per student, like the wrong-topic hint: true = say it now (and the claim is
- * recorded in notifications_log), false = said within the last 15 minutes, or the read failed (stay quiet; the refusal
- * row is written either way).
+ * The in-thread sentence is rate-limited per student, like the wrong-topic hint: true = say it now, false = said
+ * recently, someone else claimed it, or the database failed (stay quiet; the refusal row is written either way).
+ *
+ * ATOMIC. A homework album arrives as N concurrent updates, so a read-then-insert would let every one of them say it.
+ * The claim IS the insert: notifications_log has a partial unique index on (user_id, payload->>'bucket') for this
+ * notification type (migration 20261203070143), so exactly one concurrent insert per 15-minute bucket succeeds and the
+ * others get 23505. The cheap read before it keeps the sliding 15 minutes across a bucket boundary for sequential posts.
  */
 export async function claimCourseClosedHint(db: Db, userId: string, nowMs: number = Date.now()): Promise<boolean> {
   try {
@@ -135,8 +150,13 @@ export async function claimCourseClosedHint(db: Db, userId: string, nowMs: numbe
     if (Array.isArray(data) && data.length > 0) return false;
     const { error: insErr } = await db.from("notifications_log").insert({
       user_id: userId, notification_type: COURSE_CLOSED_HINT, sent_at: new Date(nowMs).toISOString(),
+      payload: { bucket: courseClosedHintBucket(nowMs) },
     });
-    if (insErr) console.error("course-closed: hint claim failed", insErr.message ?? insErr); // say it anyway, once
+    if (insErr) {
+      // 23505 = another update of the same album (or a racing post) claimed this bucket first: it says it, we don't.
+      if ((insErr as { code?: string }).code !== "23505") console.error("course-closed: hint claim failed", insErr.message ?? insErr);
+      return false;
+    }
     return true;
   } catch (e) {
     console.error("course-closed: hint threw", String(e));
