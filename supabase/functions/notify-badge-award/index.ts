@@ -25,6 +25,7 @@
 // variable. No server-side image rendering — Cloudinary composites on delivery.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { sendTelegram } from "../_shared/telegram-send.ts";
+import { firstName } from "./badge-name.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -66,16 +67,7 @@ const CODE_TO_IMG: Record<string, string> = {
 // helper and the isContentTgError/isRecipientTgError/isTerminalTgError classifiers it fed have been
 // replaced by SendOutcome.{ok,error,terminal,recipient,content} carried out of deliverBadges().
 
-// Strip glyphs Cloudinary's Arial text overlay can't render (emoji, flags, symbols) — they make the
-// generated badge image error out, so Telegram returns "failed to get HTTP URL content" and the card
-// never reaches the student. Keep letters (Latin/Cyrillic/Uzbek), marks, digits, spaces, hyphen,
-// apostrophes; drop the rest. Names that are ALL emoji collapse to "" → the "Talaba" fallback below.
-function sanitizeName(n: string | null): string {
-  return (n || "").replace(/[^\p{L}\p{M}\p{Nd}\s'’ʻʼ-]/gu, " ").replace(/\s+/g, " ").trim();
-}
-function firstName(n: string | null): string {
-  return sanitizeName(n).split(/\s+/)[0] || "Talaba";
-}
+// The overlaid first name: badge-name.ts (styled Unicode letters are folded first — see there).
 
 // Cloudinary name overlay on the 3x base (1620x2880). Only the first name
 // varies; y_1545 aligns with the empty name slot; c_fit,w_1260 keeps long names
