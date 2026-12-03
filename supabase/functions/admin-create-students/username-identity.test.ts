@@ -2,7 +2,9 @@
 //   deno test supabase/functions/admin-create-students/username-identity.test.ts
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
+  belongsToSomeoneElse,
   decideUsernameIdentity,
+  knownTelegramId,
   type InboxIdentity,
   lookupUsernameIdentities,
   normUsername,
@@ -144,4 +146,23 @@ Deno.test("username conflict: free name, the profile's own name, or a failed rea
 
 Deno.test("LIKE wildcard: 'a_ice1' does not match 'alice1' (the escaped needle is literal)", async () => {
   assertEquals(await usernameHeldElsewhere(profilesClient([{ id: B, telegram_username: "alice1" }]), "a_ice1", A), null);
+});
+
+Deno.test("knownTelegramId: explicit id wins; else the inbox account of an unheld @; else unknown", () => {
+  const unheld = decideUsernameIdentity(undefined, "@new_teacher", map({ ...barno, username: "new_teacher", holder_id: null }));
+  assertEquals(unheld.kind, "unheld");
+  assertEquals(knownTelegramId(undefined, unheld), 5254716648);
+  assertEquals(knownTelegramId(777, unheld), 777);
+  assertEquals(knownTelegramId(undefined, { kind: "none" }), null);
+  assertEquals(knownTelegramId(undefined, decideUsernameIdentity(undefined, "@ai_barno", map(barno))), null); // reuse_holder
+});
+
+Deno.test("belongsToSomeoneElse: a stale @/email match linked to ANOTHER Telegram account is refused", () => {
+  assertEquals(belongsToSomeoneElse(5254716648, 111), true);       // the @'s previous owner
+  assertEquals(belongsToSomeoneElse(5254716648, "111"), true);
+  assertEquals(belongsToSomeoneElse(5254716648, 5254716648), false); // same person
+  assertEquals(belongsToSomeoneElse(5254716648, "5254716648"), false);
+  assertEquals(belongsToSomeoneElse(5254716648, null), false);     // username-only profile: may be the same person
+  assertEquals(belongsToSomeoneElse(null, 111), false);            // nothing known: today's path
+  assertEquals(belongsToSomeoneElse(5254716648, " "), false);
 });

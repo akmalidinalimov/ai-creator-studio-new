@@ -88,6 +88,7 @@ import {
 } from "./task-cards.ts";
 import { consumeClosedPending, type ClosedBotDeps, refuseClosedTask, refuseClosedTopicPost } from "./course-closed-bot.ts";
 import { closedCourseFor, courseClosedText } from "../_shared/course-closed.ts";
+import { decideStaffUsernameLink, type StaffLinkDecision } from "./staff-link.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -2462,15 +2463,57 @@ async function membershipCheckCached(admin: any, tgId: number): Promise<Membersh
 }
 
 // GATE for first-time username-based account linking (bot commands AND website login):
-// usernames are not owned — anyone can rename to a pre-created student's username and claim
-// the account. Staff profiles (created deliberately by admins) bypass the group requirement.
-// Refusals are audited (DB-visible). Returns false when linking must be refused.
+// usernames are not owned — anyone can rename to a pre-created profile's username and claim
+// the account. Staff profiles used to bypass this gate entirely (2026-12-03 audit, F1): now an admin
+// profile is never linked by username, and a teacher only from the chat of a group they teach
+// (staff-link.ts). Refusals are audited (DB-visible). Returns false when linking must be refused.
 async function usernameLinkAllowed(admin: any, profile: any, tgId: number): Promise<boolean> {
+  let staff: StaffLinkDecision;
   try {
-    const { data: roles } = await admin.from("user_roles").select("role").eq("user_id", profile.id);
-    const staffRole = (roles || []).some((r: any) => ["admin", "superadmin", "teacher"].includes(r.role));
-    if (staffRole) return true;
-  } catch (_e) { /* fall through to membership check */ }
+    staff = await decideStaffUsernameLink({
+      roles: async () => {
+        const { data, error } = await admin.from("user_roles").select("role").eq("user_id", profile.id);
+        if (error) throw error;
+        return (data || []).map((r: any) => String(r.role));
+      },
+      teachingGroupUrls: async () => {
+        const [g, gt] = await Promise.all([
+          admin.from("groups").select("id").eq("teacher_id", profile.id),
+          admin.from("group_teachers").select("group_id").eq("teacher_id", profile.id),
+        ]);
+        const ids = [...new Set([...(g.data || []).map((r: any) => r.id), ...(gt.data || []).map((r: any) => r.group_id)])];
+        if (!ids.length) return [];
+        const { data } = await admin.from("groups").select("homework_topic_url, telegram_group_url").in("id", ids);
+        return (data || []).flatMap((r: any) => [r.homework_topic_url, r.telegram_group_url]);
+      },
+      isMember: async (chatId: string, id: number) => {
+        try {
+          const cm: any = await (await tgApi("getChatMember", { chat_id: Number(chatId), user_id: id })).json().catch(() => null);
+          if (!cm || cm.ok !== true) return null;
+          const st = cm.result?.status;
+          return st === "member" || st === "administrator" || st === "creator" ||
+            (st === "restricted" && cm.result?.is_member === true);
+        } catch (_e) { return null; }
+      },
+    }, tgId);
+  } catch (_e) {
+    staff = { kind: "refuse", reason: "indeterminate", chats: [] }; // roles unreadable: never a free pass
+  }
+  if (staff.kind === "allow") return true;
+  if (staff.kind === "refuse") {
+    console.warn("[telegram-auth] staff username-link REFUSED", { profile_id: profile.id, telegram_id: tgId, reason: staff.reason });
+    if (staff.reason !== "indeterminate") {
+      try {
+        await admin.from("admin_actions").insert({
+          actor_user_id: null, action: "username_link_refused", target_user_id: profile.id,
+          target_resource_type: "profile", target_resource_id: profile.id,
+          details: { telegram_id: tgId, telegram_username: profile.telegram_username || null, staff: true,
+                     reason: staff.reason, chats: staff.chats },
+        });
+      } catch (_e) { /* audit best-effort */ }
+    }
+    return false;
+  }
   const m = await membershipCheckCached(admin, tgId);
   if (m === null) {
     // Unknown (API storm): refuse WITHOUT caching — the next message retries cleanly.

@@ -96,6 +96,27 @@ export function decideUsernameIdentity(
   return { kind: "reuse_holder", identity };
 }
 
+/**
+ * The Telegram account this row is KNOWN to be for: its own telegram_user_id, else the account the inbox saw using the
+ * @username ("unheld": nobody's profile holds it yet). null = unknown.
+ */
+export function knownTelegramId(explicitTelegramId: number | undefined, decision: IdentityDecision): number | null {
+  if (explicitTelegramId !== undefined) return explicitTelegramId;
+  return decision.kind === "unheld" ? Number(decision.identity.telegram_id) : null;
+}
+
+/**
+ * A stored @username (or the tg-<username>@telegram.local placeholder email made from it) outlives a rename: the
+ * profile it finds can belong to the @'s PREVIOUS owner. It is someone else's when it is already linked to a Telegram
+ * account different from the one this row is known to be for. Applying a role/group to it would hand it to the wrong
+ * person, so such a row is refused (2026-12-03 audit, F4/F5).
+ */
+export function belongsToSomeoneElse(known: number | null, profileTelegramId: number | string | null | undefined): boolean {
+  if (known === null || profileTelegramId === null || profileTelegramId === undefined) return false;
+  const p = String(profileTelegramId).trim();
+  return p !== "" && p !== String(known);
+}
+
 // deno-lint-ignore no-explicit-any
 type QueryClient = { from: (t: string) => any };
 
