@@ -13,6 +13,7 @@ import {
   moveAuditDetails,
 } from "../_shared/course-move-guard.ts";
 import { dbRefusedMoveRow, type RefusedMoveRow, refusedMoveRow } from "./move-row.ts";
+import { decideUsernameIdentity, type InboxIdentity, lookupUsernameIdentities, usernameHeldElsewhere } from "./username-identity.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -247,11 +248,32 @@ Deno.serve(async (req) => {
     };
 
     // A refused move (refusedMoveRow) carries NO userId on purpose; see move-row.ts.
-    const results: Array<{ email: string; status: string; password?: string; userId?: string; error?: string; action_link?: string | null; row_index?: number; identifier_used?: string; linked_telegram_id?: boolean } | RefusedMoveRow> = [];
+    const results: Array<{ email: string; status: string; password?: string; userId?: string; error?: string; action_link?: string | null; row_index?: number; identifier_used?: string; linked_telegram_id?: boolean; reused_telegram_account?: boolean } | RefusedMoveRow> = [];
     const requestId = (crypto as any).randomUUID ? (crypto as any).randomUUID() : `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const auditLog = (row_index: number, identifier_used: string, action: string, error?: string) => {
       console.log(JSON.stringify({ scope: "admin-create-students", request_id: requestId, row_index, identifier_used, action, ...(error ? { error } : {}) }));
     };
+
+    // 2026-12-03 (the Barno twin, username-identity.ts): every @username of the request -> the Telegram account that
+    // last used it -> the profile holding that telegram_id. One lookup per request. A failed lookup falls back to
+    // today's username matching, visibly (platform_error_log). Rows that carry their own telegram_user_id (the bot's
+    // auto-register) never use it, so they are not looked up (no extra read on the bot's path).
+    const identityLookup = await lookupUsernameIdentities(
+      admin,
+      students.filter((s) => String(s?.telegram_user_id ?? "").replace(/[^\d]/g, "") === "").map((s) => s?.telegram_username),
+    );
+    if (identityLookup.error) {
+      console.error("username identity lookup failed", identityLookup.error);
+      try {
+        await admin.from("platform_error_log").insert({
+          source: "admin-create-students",
+          action: "username_identity_lookup_failed",
+          message: identityLookup.error.slice(0, 1000),
+          user_id: null,
+          context: { request_id: requestId, rows: students.length },
+        });
+      } catch (_e) { /* logging must never throw */ }
+    }
 
     // PR-3a: the one gate in front of every write that changes an EXISTING student's group_id (the matched-
     // profile path and the email-collision adoption path below). A move between courses is refused untouched
@@ -426,6 +448,43 @@ Deno.serve(async (req) => {
         const { data: e1 } = await admin.from("profiles").select("id, group_id, telegram_username, telegram_id").eq("telegram_id", tgIdNum).maybeSingle();
         if (e1) { existingId = (e1 as any).id; existingGroupId = (e1 as any).group_id || null; existingTgUsername = (e1 as any).telegram_username ?? null; existingTgId = (e1 as any).telegram_id ?? null; }
       }
+      // IDENTITY (2026-12-03): the Telegram account behind the @username. When a profile already holds its telegram_id,
+      // that profile IS this person (whatever name it still carries): the row is applied to it, and its
+      // telegram_username is updated below — never a username-only twin the bot cannot see.
+      let reusedIdentity: InboxIdentity | null = null;
+      if (!existingId) {
+        const idv = decideUsernameIdentity(tgIdNum, tgUserNorm, identityLookup.byUsername);
+        const idDetails = idv.kind === "none" ? null : {
+          username: tgUserNorm, telegram_id: idv.identity.telegram_id, last_seen: idv.identity.last_seen,
+          holder_username: idv.identity.holder_username, role: s.role || "student", target_group_id: resolvedGroupId,
+          caller: isSystem ? "system" : "admin", request_id: requestId,
+        };
+        if (idv.kind === "holder_archived") {
+          // No userId on a refusal (see move-row.ts): no caller may go on to act on that account.
+          const err = `@${tgUserNorm} — bu Telegram hisobi arxivlangan profilga tegishli. Avval o'sha profilni tiklang; yangi hisob ochilmadi.`;
+          results.push({ email, status: "identity_archived", error: err, row_index, identifier_used });
+          auditLog(row_index, identifier_used, "identity_archived");
+          await logAdminAction(admin, actorId, "username_identity_refused", {
+            target_user_id: idv.identity.holder_id!, target_resource_type: "profile", target_resource_id: idv.identity.holder_id!,
+            details: { ...idDetails, reason: "holder_archived" },
+          });
+          continue;
+        }
+        if (idv.kind === "reuse_holder") {
+          const { data: h } = await admin.from("profiles").select("id, group_id, telegram_username, telegram_id")
+            .eq("id", idv.identity.holder_id!).maybeSingle();
+          if (h) {
+            existingId = (h as any).id; existingGroupId = (h as any).group_id || null;
+            existingTgUsername = (h as any).telegram_username ?? null; existingTgId = (h as any).telegram_id ?? null;
+            reusedIdentity = idv.identity;
+            auditLog(row_index, identifier_used, "username_identity_reused");
+            await logAdminAction(admin, actorId, "username_identity_reused", {
+              target_user_id: existingId!, target_resource_type: "profile", target_resource_id: existingId!,
+              details: { ...idDetails, previous_username: existingTgUsername },
+            });
+          }
+        }
+      }
       if (!existingId && tgUserNorm) {
         // Case-INSENSITIVE: tgUserNorm is lowercased but stored usernames keep their case (110 profiles
         // are mixed-case). An exact .eq() missed every one of them, so re-adding such a student fell
@@ -563,6 +622,20 @@ Deno.serve(async (req) => {
           const csvNormCmp = csvTgUsernameRaw.replace(/^@/, "").toLowerCase();
           if (dbNorm !== csvNormCmp) patch.telegram_username = csvTgUsernameRaw;
         }
+        // The new name may still sit on a stale twin (the unique index would fail the WHOLE row, role and group too):
+        // apply the rest, keep the name where it is, and leave a DB-visible conflict (username_twin_watchdog names the twin).
+        if (patch.telegram_username) {
+          const heldBy = await usernameHeldElsewhere(admin, patch.telegram_username, existingId);
+          if (heldBy) {
+            delete patch.telegram_username;
+            auditLog(row_index, identifier_used, "telegram_username_conflict");
+            await logAdminAction(admin, actorId, "telegram_username_conflict", {
+              target_user_id: existingId, target_resource_type: "profile", target_resource_id: existingId,
+              details: { source: "admin-create-students", username: csvTgUsernameRaw, held_by: heldBy, profile_id: existingId,
+                         telegram_id: existingTgId, request_id: requestId },
+            });
+          }
+        }
         if (tgIdNum !== undefined) patch.telegram_id = tgIdNum;
         if (Object.keys(patch).length) {
           const { error: updateErr } = await admin.from("profiles").update(patch).eq("id", existingId);
@@ -608,7 +681,7 @@ Deno.serve(async (req) => {
         } else if (incomingRole === "admin") {
           await admin.from("user_roles").upsert({ user_id: existingId, role: "admin", ...(actorId ? { created_by: actorId } : {}) } as any, { onConflict: "user_id,role" });
         }
-        results.push({ email, status: "updated", userId: existingId, row_index, identifier_used });
+        results.push({ email, status: "updated", userId: existingId, row_index, identifier_used, ...(reusedIdentity ? { reused_telegram_account: true } : {}) });
         auditLog(row_index, identifier_used, "matched");
         continue;
       }
@@ -632,6 +705,20 @@ Deno.serve(async (req) => {
             if (!list?.users || list.users.length < 200) break;
           }
           if (foundId) {
+            // 2026-12-03: an ARCHIVED account is never re-adopted through its placeholder email (an archived twin keeps
+            // tg-<username>@telegram.local forever). Reviving it, or making a new one, is the admin's decision.
+            const { data: fstate } = await admin.from("profiles").select("archived_at, status").eq("id", foundId).maybeSingle();
+            if (fstate && ((fstate as any).archived_at || (fstate as any).status === "archived")) {
+              const err = "Bu foydalanuvchi arxivlangan. Avval uni tiklang (Arxiv bo'limi) — qayta ishlatilmadi.";
+              results.push({ email, status: "identity_archived", error: err, row_index, identifier_used });
+              auditLog(row_index, identifier_used, "identity_archived_email_collision");
+              await logAdminAction(admin, actorId, "username_identity_refused", {
+                target_user_id: foundId, target_resource_type: "profile", target_resource_id: foundId,
+                details: { reason: "email_collision_archived", email, username: tgUserNorm || null, role: s.role || "student",
+                           caller: isSystem ? "system" : "admin", request_id: requestId },
+              });
+              continue;
+            }
             // PR-3a: adopting an existing account re-groups it too, so it goes through the same move guard.
             let collisionOverride: { facts: CourseMoveFacts; adminId: string } | null = null;
             if (resolvedGroupId && s.role !== "teacher" && s.role !== "admin") {
