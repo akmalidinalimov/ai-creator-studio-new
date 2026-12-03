@@ -79,6 +79,13 @@ genuinely can't be prevented upstream:
 **Graceful is not silent:** every fallback path (an "open in Telegram", a "not available", a "try
 again") MUST also emit a counter/signal, or a broken feature hides behind a friendly HTTP 200.
 
+**A signal nobody reads is not a signal.** Every failure-like `admin_actions` action (name matches
+`ops_is_failure_signal()`: fail/error/refused/denied/stale/missing/…) needs a row in `ops_signal_registry` in the
+SAME PR: `watched` (+ the watchdog that alerts on it), `expected` (+ why it is normal), or `alert` (this watchdog is
+its watcher). `unwatched_signal_watchdog` (:35) DMs admins about any failure signal with no row, and about any
+registered one over its `ceiling_24h`. Precedent: Barno's twin logged `teacher_question_teacher_unreachable` 87 times
+in 3 days and nobody saw it.
+
 **A deploy self-test must not be able to mutate what it is checking.** Gate the CALL, not the
 assertion. `run_the_function(); if (flag_is_off and result <> 0) then raise;` only fires on the
 disabled path — if the flag is ON at deploy time the function does its real work and the migration
