@@ -89,6 +89,10 @@ import {
 import { consumeClosedPending, type ClosedBotDeps, refuseClosedTask, refuseClosedTopicPost } from "./course-closed-bot.ts";
 import { closedCourseFor, courseClosedText } from "../_shared/course-closed.ts";
 import { isStaffProfile, linkedOne } from "./staff-link.ts";
+import {
+  classifyChatMember, gateFor, type GatedConfig, type GatedDeps, missingUpdates, onJoinRequest, onSelfJoin, parseConfig,
+  recheck, type TgResult, withRequiredUpdates,
+} from "./gated-channel.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -1199,6 +1203,121 @@ const BOT_TOKEN = Deno.env.get("TELEGRAM_BOT_TOKEN") || "";
 const WEBHOOK_SECRET = Deno.env.get("BOT_WEBHOOK_SECRET") || "";
 const SITE_URL = (Deno.env.get("SITE_URL") || "").replace(/\/$/, "");
 const SUPPORT_HANDLE = Deno.env.get("TELEGRAM_SUPPORT_HANDLE") || ""; // e.g. "aicreators_support"
+
+// ===== Gated channels (gated-channel.ts, 2026-12-04: CLAUDE MONTAJ admits only DARSLIKLAR members) =====
+let __gatedCfg: { at: number; cfg: GatedConfig } | null = null;
+async function loadGatedConfig(admin: any): Promise<GatedConfig> {
+  if (__gatedCfg && Date.now() - __gatedCfg.at < 60_000) return __gatedCfg.cfg;
+  const { data, error } = await admin.from("platform_settings").select("value").eq("key", "gated_channels").maybeSingle();
+  if (error) throw new Error(`gated_channels read failed: ${error.message}`);
+  const cfg = parseConfig(data?.value);
+  __gatedCfg = { at: Date.now(), cfg };
+  return cfg;
+}
+async function tgJson(method: string, body: Record<string, unknown>): Promise<TgResult> {
+  const r = await tgApi(method, body);
+  const j: any = await r.json().catch(() => null);
+  return { ok: j?.ok === true, result: j?.result, description: j?.description ?? (j ? undefined : `http_${r.status}`) };
+}
+function gatedDeps(admin: any): GatedDeps {
+  return {
+    tg: tgJson,
+    record: async (r) => {
+      const { error } = await admin.rpc("gated_channel_record", {
+        p_chat_id: r.chat_id, p_telegram_id: r.telegram_id, p_username: r.username, p_kind: r.kind, p_state: r.state,
+        p_allowed_via: r.allowed_via ?? null, p_error: r.error ?? null,
+      });
+      if (error) {
+        await logHealthOnce(admin, "gated_channel_failed", `record:${r.chat_id}:${r.telegram_id}`,
+          { step: "record", chat_id: r.chat_id, telegram_id: r.telegram_id, state: r.state, error: String(error.message).slice(0, 200) },
+          { source: "telegram-bot-webhook" });
+      }
+    },
+    health: async (action, details, dedupe) => {
+      if (dedupe) await logHealthOnce(admin, action, dedupe, details, { source: "telegram-bot-webhook" });
+      else await logHealth(admin, action, details, { source: "telegram-bot-webhook" });
+    },
+  };
+}
+
+/**
+ * The 15-min tick (cron gated-channel-reconcile): (1) chat_join_request + chat_member must be in the webhook's
+ * allowed_updates — re-registered with the SAME url, secret and every update type already delivered; (2) each gated
+ * channel gets its request-to-join link once (sent to admins); (3) pending requests / unverified joins re-checked.
+ */
+async function runGatedChannelReconcile(admin: any): Promise<Record<string, unknown>> {
+  const report: Record<string, unknown> = { webhook: "ok" };
+  const info = await tgJson("getWebhookInfo", {});
+  const wi: any = info.result || {};
+  const missing = info.ok ? missingUpdates(wi.allowed_updates) : [];
+  if (!info.ok) {
+    report.webhook = "unknown";
+  } else if (missing.length) {
+    if (!WEBHOOK_SECRET || !String(wi.url || "").includes("/telegram-bot-webhook")) {
+      report.webhook = "not_fixed";
+      await logHealthOnce(admin, "gated_channel_failed", "webhook:precondition",
+        { step: "webhook", missing, reason: !WEBHOOK_SECRET ? "no secret in env" : "unexpected webhook url" }, { source: "telegram-bot-webhook" });
+    } else {
+      const body: Record<string, unknown> = {
+        url: wi.url, secret_token: WEBHOOK_SECRET, allowed_updates: withRequiredUpdates(wi.allowed_updates),
+        drop_pending_updates: false,
+      };
+      if (wi.max_connections) body.max_connections = wi.max_connections;
+      // never ip_address: re-sending the pinned IP could lock the bot onto a stale address after a DNS move
+      const set = await tgJson("setWebhook", body);
+      report.webhook = set.ok ? `added:${missing.join(",")}` : "set_failed";
+      if (set.ok) await logHealth(admin, "gated_channel_webhook_updated", { added: missing }, { source: "telegram-bot-webhook" });
+      else await logHealthOnce(admin, "gated_channel_failed", "webhook:set", { step: "webhook", error: String(set.description || "").slice(0, 200) },
+        { source: "telegram-bot-webhook" });
+    }
+  }
+  __gatedCfg = null; // fresh config for the tick
+  const cfg = await loadGatedConfig(admin);
+  if (!cfg.enabled) return { ...report, enabled: false };
+  const deps = gatedDeps(admin);
+  const counts: Record<string, number> = {};
+  for (const gate of cfg.channels) {
+    if (!gate.invite_link) {
+      const link = await tgJson("createChatInviteLink", { chat_id: gate.chat_id, name: "AI Creators — so'rov", creates_join_request: true });
+      const url = (link.result as any)?.invite_link;
+      if (link.ok && url) {
+        const { data: saved } = await admin.rpc("gated_channel_set_invite_link", { p_chat_id: gate.chat_id, p_link: url });
+        if (saved) {
+          const { data: admins } = await admin.from("user_roles").select("profiles!inner(telegram_id)").in("role", ["admin", "superadmin"]);
+          const ids = [...new Set(((admins || []) as any[]).map((a) => a.profiles?.telegram_id).filter(Boolean))].slice(0, 5);
+          for (const id of ids) {
+            await sendTelegram(BOT_TOKEN, "sendMessage", {
+              chat_id: id, disable_web_page_preview: true,
+              text: `🔐 ${gate.title}: qo'shilish so'rovi havolasi tayyor.\n\n${url}\n\nShu havolani tarqating. Bot DARSLIKLAR kanallari a'zolarini o'zi tasdiqlaydi, qolganlar so'rovda kutib turadi.`,
+            }, { admin, purpose: "gated_channel_invite_link", recipientId: id });
+          }
+          report.invite_link = "created";
+        }
+      } else {
+        await logHealthOnce(admin, "gated_channel_failed", `invite:${gate.chat_id}`,
+          { step: "invite_link", chat_id: gate.chat_id, error: String(link.description || "").slice(0, 200) }, { source: "telegram-bot-webhook" });
+      }
+    }
+    const { data: due, error } = await admin.from("gated_channel_joins")
+      .select("telegram_id, username, kind, state, attempts")
+      .eq("chat_id", gate.chat_id).in("state", ["pending", "unverified"])
+      .gt("created_at", new Date(Date.now() - 30 * 86400_000).toISOString())
+      .order("last_checked_at", { ascending: true, nullsFirst: true }).limit(25);
+    if (error) throw new Error(`gated_channel_joins read failed: ${error.message}`);
+    for (const row of (due || []) as any[]) {
+      const st = await recheck(deps, gate, { telegram_id: Number(row.telegram_id), username: row.username, kind: row.kind });
+      if (st) counts[st] = (counts[st] || 0) + 1;
+      // bounded "unknown": a direct joiner Telegram keeps failing to answer for is INSIDE the channel unverified —
+      // never removed on a guess, but after ~2 h (8 ticks) an admin is told who to check by hand ('alert' signal)
+      if (st === "unverified" && row.kind === "direct" && Number(row.attempts) >= 8) {
+        await logHealthOnce(admin, "gated_channel_failed", `unverified:${gate.chat_id}:${row.telegram_id}`,
+          { step: "unverified_stuck", chat_id: gate.chat_id, channel: gate.title, telegram_id: Number(row.telegram_id),
+            username: row.username, attempts: Number(row.attempts) }, { source: "telegram-bot-webhook" });
+      }
+    }
+  }
+  return { ...report, checked: counts };
+}
 
 async function tgApi(method: string, body: unknown): Promise<Response> {
   // The bot-core raw sender, called from dozens of heterogeneous per-call-site sends (incl.
@@ -9830,6 +9949,17 @@ Deno.serve(async (req) => {
         return new Response(JSON.stringify({ status: "crashed" }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
     }
+    if (body?.action === "gated_channel_reconcile") {
+      const adminC = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+      try {
+        const report = await runGatedChannelReconcile(adminC);
+        return new Response(JSON.stringify(report), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      } catch (e) {
+        await logHealthOnce(adminC, "gated_channel_failed", "reconcile", { step: "reconcile", error: redactSecrets(e).slice(0, 300) },
+          { source: "telegram-bot-webhook" });
+        return new Response(JSON.stringify({ status: "crashed" }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+    }
     if (body?.action === "menu_button_sweep") {
       // On demand: one tick now ({"restart": true} starts a fresh pass). Same bounds as the minute tick.
       const adminC = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -9899,8 +10029,30 @@ Deno.serve(async (req) => {
     // Telegram membership. A join marks them a member at once (unlocks); a leave asks course-membership-check to
     // re-probe them (they may still be in the channel or another group) — the lock itself only ever comes from it.
     // Both RPCs are no-ops for a chat that belongs to no such course, and for anyone who is not enrolled there.
+    // Gated channels (gated-channel.ts): a request to join CLAUDE MONTAJ — approved for DARSLIKLAR members, otherwise
+    // left pending (never declined). Not a gated chat → ignored (200).
+    if (update.chat_join_request) {
+      try {
+        const gate = gateFor(await loadGatedConfig(admin), Number(update.chat_join_request?.chat?.id));
+        if (gate) await onJoinRequest(gatedDeps(admin), gate, update.chat_join_request);
+      } catch (e) {
+        await logHealthOnce(admin, "gated_channel_failed", `jr:${update.chat_join_request?.from?.id}`,
+          { step: "join_request", error: String(e).slice(0, 200) }, { source: "telegram-bot-webhook" });
+      }
+      return new Response("ok", { status: 200, headers: corsHeaders });
+    }
+
     if (update.chat_member) {
       const cm = update.chat_member;
+      // Gated channels: someone joined CLAUDE MONTAJ by themselves (an open link) — kept if a DARSLIKLAR member,
+      // removed otherwise. Approved requests / admin adds are never touched. Independent of the course logic below.
+      try {
+        const gate = gateFor(await loadGatedConfig(admin), Number(cm?.chat?.id));
+        if (gate && classifyChatMember(cm) === "self_join") await onSelfJoin(gatedDeps(admin), gate, cm.new_chat_member.user);
+      } catch (e) {
+        await logHealthOnce(admin, "gated_channel_failed", `cm:${cm?.new_chat_member?.user?.id}`,
+          { step: "self_join", error: String(e).slice(0, 200) }, { source: "telegram-bot-webhook" });
+      }
       const tg = Number(cm?.new_chat_member?.user?.id);
       const chat = Number(cm?.chat?.id);
       const st = cm?.new_chat_member?.status;
