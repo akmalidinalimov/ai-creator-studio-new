@@ -1299,7 +1299,7 @@ async function runGatedChannelReconcile(admin: any): Promise<Record<string, unkn
       }
     }
     const { data: due, error } = await admin.from("gated_channel_joins")
-      .select("telegram_id, username, kind")
+      .select("telegram_id, username, kind, state, attempts")
       .eq("chat_id", gate.chat_id).in("state", ["pending", "unverified"])
       .gt("created_at", new Date(Date.now() - 30 * 86400_000).toISOString())
       .order("last_checked_at", { ascending: true, nullsFirst: true }).limit(25);
@@ -1307,6 +1307,13 @@ async function runGatedChannelReconcile(admin: any): Promise<Record<string, unkn
     for (const row of (due || []) as any[]) {
       const st = await recheck(deps, gate, { telegram_id: Number(row.telegram_id), username: row.username, kind: row.kind });
       if (st) counts[st] = (counts[st] || 0) + 1;
+      // bounded "unknown": a direct joiner Telegram keeps failing to answer for is INSIDE the channel unverified —
+      // never removed on a guess, but after ~2 h (8 ticks) an admin is told who to check by hand ('alert' signal)
+      if (st === "unverified" && row.kind === "direct" && Number(row.attempts) >= 8) {
+        await logHealthOnce(admin, "gated_channel_failed", `unverified:${gate.chat_id}:${row.telegram_id}`,
+          { step: "unverified_stuck", chat_id: gate.chat_id, channel: gate.title, telegram_id: Number(row.telegram_id),
+            username: row.username, attempts: Number(row.attempts) }, { source: "telegram-bot-webhook" });
+      }
     }
   }
   return { ...report, checked: counts };
