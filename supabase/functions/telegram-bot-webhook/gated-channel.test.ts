@@ -87,9 +87,15 @@ Deno.test("self-join by a member is kept; unknown is never removed", async () =>
   assertEquals(f.calls.some((c) => c[0] === "banChatMember"), false);
 });
 
-Deno.test("'user not found' in an allowed channel is a clean no", async () => {
+Deno.test("'user not found' is UNKNOWN, never a reason to remove", async () => {
   const f = fakeDeps({ [CH7]: { ok: false, description: "Bad Request: user not found" } });
-  assertEquals(await onSelfJoin(f.deps, gate, { id: 53 }), "removed");
+  assertEquals(await onSelfJoin(f.deps, gate, { id: 53 }), "unverified");
+  assertEquals(f.calls.some((c) => c[0] === "banChatMember"), false);
+});
+
+Deno.test("a non-string invite_link in the config is ignored", () => {
+  const c = parseConfig({ channels: [{ chat_id: MONTAJ, allow_from: [CH7], invite_link: 5 }] });
+  assertEquals(c.channels[0].invite_link, null);
 });
 
 Deno.test("reconcile: a pending request is approved once the person joins a DARSLIKLAR channel", async () => {

@@ -1263,7 +1263,7 @@ async function runGatedChannelReconcile(admin: any): Promise<Record<string, unkn
         drop_pending_updates: false,
       };
       if (wi.max_connections) body.max_connections = wi.max_connections;
-      if (wi.ip_address) body.ip_address = wi.ip_address;
+      // never ip_address: re-sending the pinned IP could lock the bot onto a stale address after a DNS move
       const set = await tgJson("setWebhook", body);
       report.webhook = set.ok ? `added:${missing.join(",")}` : "set_failed";
       if (set.ok) await logHealth(admin, "gated_channel_webhook_updated", { added: missing }, { source: "telegram-bot-webhook" });

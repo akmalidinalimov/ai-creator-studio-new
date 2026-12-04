@@ -26,7 +26,8 @@ export function parseConfig(v: unknown): GatedConfig {
       const id = Number(x.chat_id);
       const allow = (Array.isArray(x.allow_from) ? x.allow_from : []).map(Number).filter(Number.isSafeInteger);
       if (!Number.isSafeInteger(id) || allow.length === 0) return [];
-      return [{ chat_id: id, title: String(x.title ?? id), allow_from: allow, invite_link: (x.invite_link as string) ?? null }];
+      return [{ chat_id: id, title: String(x.title ?? id), allow_from: allow,
+               invite_link: typeof x.invite_link === "string" && x.invite_link ? x.invite_link : null }];
     }),
   };
 }
@@ -106,9 +107,9 @@ export async function checkAllowed(deps: GatedDeps, gate: GatedChannel, tgId: nu
   for (const ch of gate.allow_from) {
     const r = await deps.tg("getChatMember", { chat_id: ch, user_id: tgId }).catch(() => ({ ok: false } as TgResult));
     if (!r.ok) {
-      // "user not found" / "member not found" for a channel = never been there: a clean no
-      const d = String(r.description || "");
-      answers.push(/user not found|member not found|PARTICIPANT_ID_INVALID/i.test(d) ? false : null);
+      // Any error is UNKNOWN, never "not a member": Telegram also says "user not found" when it cannot resolve the
+      // user, and a wrong "no" would REMOVE someone. A real non-member comes back ok:true with status "left".
+      answers.push(null);
       continue;
     }
     const inChat = isInChat(r.result as never);

@@ -29,7 +29,9 @@ revoke all on table public.gated_channel_joins from public, anon, authenticated;
 grant select, insert, update, delete on table public.gated_channel_joins to service_role;
 
 -- One row per person per gated channel; every check bumps attempts. A newer event of another kind replaces the old
--- one (e.g. a removed direct joiner who later sends a request). Final states stamp decided_at.
+-- one (e.g. a removed direct joiner who later sends a request). Final states stamp decided_at once (a repeat keeps the
+-- original time). A stale non-final write (webhook vs reconcile race) cannot undo a final decision of the same kind made
+-- in the last 10 minutes.
 create or replace function public.gated_channel_record(
   p_chat_id bigint, p_telegram_id bigint, p_username text, p_kind text, p_state text,
   p_allowed_via bigint default null, p_error text default null)
@@ -50,7 +52,12 @@ as $fn$
          attempts        = case when g.state = excluded.state and g.kind = excluded.kind then g.attempts + 1 else 1 end,
          last_error      = excluded.last_error,
          last_checked_at = now(),
-         decided_at      = case when excluded.state in ('approved', 'allowed', 'removed', 'gone') then now() else null end;
+         decided_at      = case when excluded.state in ('approved', 'allowed', 'removed', 'gone')
+                                then case when g.state = excluded.state then coalesce(g.decided_at, now()) else now() end
+                                else null end
+   where not (excluded.state in ('pending', 'unverified') and g.kind = excluded.kind
+              and g.state in ('approved', 'allowed', 'removed', 'gone')
+              and g.decided_at > now() - interval '10 minutes');
 $fn$;
 revoke execute on function public.gated_channel_record(bigint, bigint, text, text, text, bigint, text) from public, anon, authenticated;
 grant execute on function public.gated_channel_record(bigint, bigint, text, text, text, bigint, text) to service_role;
@@ -64,12 +71,17 @@ set search_path = public, pg_temp
 as $fn$
 declare _n int;
 begin
+  -- only an array of channels is rewritten (order kept), and only when THIS channel still has no link
   update public.platform_settings p
      set value = jsonb_set(p.value, '{channels}', (
-           select coalesce(jsonb_agg(case when (c->>'chat_id')::bigint = p_chat_id and coalesce(c->>'invite_link', '') = ''
-                                          then c || jsonb_build_object('invite_link', p_link) else c end), '[]'::jsonb)
-             from jsonb_array_elements(p.value->'channels') c))
-   where p.key = 'gated_channels';
+           select jsonb_agg(case when (c->>'chat_id')::bigint = p_chat_id
+                                 then c || jsonb_build_object('invite_link', p_link) else c end order by o)
+             from jsonb_array_elements(p.value->'channels') with ordinality as e(c, o))),
+         updated_at = now()
+   where p.key = 'gated_channels'
+     and jsonb_typeof(p.value->'channels') = 'array'
+     and exists (select 1 from jsonb_array_elements(p.value->'channels') c
+                  where (c->>'chat_id')::bigint = p_chat_id and coalesce(c->>'invite_link', '') = '');
   get diagnostics _n = row_count;
   return _n > 0;
 end
