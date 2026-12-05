@@ -3,8 +3,8 @@
 //
 //   • join REQUEST (the "request to join" link)  → member of an allowed channel: approved at once;
 //                                                   otherwise left PENDING, silently (owner: "keep as request")
-//   • direct JOIN (an old open link)              → member: kept; not a member: removed (ban + unban, so they can
-//                                                   still send a join request later)
+//   • direct JOIN (an old open link)              → left alone (owner 2026-12-05). Only when a channel sets
+//                                                   remove_non_members: true is a non-member removed (ban + unban).
 //   • added by an admin / approved by an admin    → never touched
 //   • every 15 min (reconcile)                     → pending requests and unverified joins are re-checked, so someone
 //                                                   who joins a DARSLIKLAR channel later is approved without asking
@@ -13,7 +13,11 @@
 // Config + kill-switch: platform_settings.gated_channels. Every person/outcome: public.gated_channel_joins.
 // Pure decisions + injected I/O (gated-channel.test.ts runs it with fakes).
 
-export type GatedChannel = { chat_id: number; title: string; allow_from: number[]; invite_link?: string | null };
+export type GatedChannel = {
+  chat_id: number; title: string; allow_from: number[]; invite_link?: string | null;
+  /** remove non-members who join directly (open link). Default OFF — owner 2026-12-05: "leave them, we add them manually". */
+  remove_non_members?: boolean;
+};
 export type GatedConfig = { enabled: boolean; channels: GatedChannel[] };
 
 export function parseConfig(v: unknown): GatedConfig {
@@ -27,7 +31,8 @@ export function parseConfig(v: unknown): GatedConfig {
       const allow = (Array.isArray(x.allow_from) ? x.allow_from : []).map(Number).filter(Number.isSafeInteger);
       if (!Number.isSafeInteger(id) || allow.length === 0) return [];
       return [{ chat_id: id, title: String(x.title ?? id), allow_from: allow,
-               invite_link: typeof x.invite_link === "string" && x.invite_link ? x.invite_link : null }];
+               invite_link: typeof x.invite_link === "string" && x.invite_link ? x.invite_link : null,
+               remove_non_members: x.remove_non_members === true }];
     }),
   };
 }
@@ -180,6 +185,7 @@ export async function onSelfJoin(deps: GatedDeps, gate: GatedChannel, user: { id
 /** Re-check one due row (pending request / unverified direct join). */
 export async function recheck(deps: GatedDeps, gate: GatedChannel,
   row: { telegram_id: number; username: string | null; kind: "request" | "direct" }): Promise<JoinState | null> {
+  if (row.kind === "direct" && !gate.remove_non_members) return null; // removal off: a direct joiner is left alone
   if (row.kind === "request") return await onJoinRequest(deps, gate, { from: { id: row.telegram_id, username: row.username ?? undefined } });
   // a direct join: still in the channel? (they may have left, or an admin removed them)
   const r = await deps.tg("getChatMember", { chat_id: gate.chat_id, user_id: row.telegram_id }).catch(() => ({ ok: false } as TgResult));

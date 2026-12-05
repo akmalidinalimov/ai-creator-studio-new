@@ -105,7 +105,8 @@ Deno.test("reconcile: a pending request is approved once the person joins a DARS
 
 Deno.test("reconcile: an unverified direct joiner who already left is closed as gone", async () => {
   const f = fakeDeps({ [MONTAJ]: { ok: true, result: { status: "left" } } });
-  assertEquals(await recheck(f.deps, gate, { telegram_id: 61, username: null, kind: "direct" }), "gone");
+  const gateOn = { ...gate, remove_non_members: true }; // only a channel that opted into removal re-checks direct joins
+  assertEquals(await recheck(f.deps, gateOn, { telegram_id: 61, username: null, kind: "direct" }), "gone");
 });
 
 Deno.test("allowed_updates: adds chat_join_request + chat_member without dropping anything", () => {
@@ -114,4 +115,16 @@ Deno.test("allowed_updates: adds chat_join_request + chat_member without droppin
   const merged = withRequiredUpdates(["message", "callback_query", "chat_member", "my_chat_member", "message_reaction"]);
   assertEquals(merged.includes("message_reaction") && merged.includes("chat_join_request") && merged.includes("callback_query"), true);
   assertEquals(withRequiredUpdates([]).includes("message"), true);
+});
+
+Deno.test("removal is OFF by default: config without remove_non_members never removes", () => {
+  assertEquals(gate.remove_non_members, false);
+  const on = parseConfig({ channels: [{ chat_id: MONTAJ, allow_from: [CH7], remove_non_members: true }] });
+  assertEquals(on.channels[0].remove_non_members, true);
+});
+
+Deno.test("reconcile with removal off: a direct joiner row is left alone (no Telegram calls)", async () => {
+  const f = fakeDeps({});
+  assertEquals(await recheck(f.deps, gate, { telegram_id: 70, username: null, kind: "direct" }), null);
+  assertEquals(f.calls.length, 0);
 });
