@@ -1,5 +1,7 @@
 import { forwardRef, useImperativeHandle, useEffect, useRef } from "react";
+import { Maximize2, Minimize2 } from "lucide-react";
 import { reportClientError } from "@/lib/beacon";
+import { useExpandedFrame } from "@/lib/useExpandedFrame";
 
 interface Props {
   libraryId: string;
@@ -50,6 +52,10 @@ export const BunnyVideoPlayer = forwardRef<BunnyPlayerHandle, Props>(function Bu
   useImperativeHandle(ref, () => ({ video: null }), []);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  // Our own full-screen (2026-12-05): the player's built-in button does nothing inside Telegram's webview.
+  const frameRef = useRef<HTMLDivElement>(null);
+  const { expanded, enter, exit, style: expandedStyle } = useExpandedFrame(frameRef);
+  const rotated = expanded && window.innerHeight > window.innerWidth;
   const lastTickRef = useRef<number>(0);
   const lastTimeRef = useRef<number>(0);
   const lastTickPosRef = useRef<number>(0);
@@ -184,16 +190,29 @@ export const BunnyVideoPlayer = forwardRef<BunnyPlayerHandle, Props>(function Bu
   }, [libraryId, videoGuid]);
 
   return (
-    <div className="relative w-full aspect-video bg-black overflow-hidden rounded-lg">
+    <div ref={frameRef} style={expandedStyle} className="relative w-full aspect-video bg-black overflow-hidden rounded-lg">
       <iframe
         ref={iframeRef}
         src={src}
         loading="lazy"
-        allow="accelerometer; gyroscope; autoplay; encrypted-media; picture-in-picture;"
+        allow="accelerometer; gyroscope; autoplay; encrypted-media; picture-in-picture; fullscreen"
         allowFullScreen
         className="absolute inset-0 w-full h-full border-0"
         title="Bunny video player"
       />
+      <button
+        type="button"
+        onClick={expanded ? exit : enter}
+        aria-label={expanded ? "Kichraytirish" : "To'liq ekran"}
+        title={expanded ? "Kichraytirish" : "To'liq ekran"}
+        className="absolute right-2 z-10 grid size-10 place-items-center rounded-full bg-black/55 text-white backdrop-blur-sm transition-colors hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+        style={{
+          // in Telegram full screen (not rotated) its own buttons sit at the top — stay below them
+          top: expanded && !rotated ? "calc(max(var(--tg-safe-area-top, 0px), env(safe-area-inset-top, 0px)) + 0.5rem)" : "0.5rem",
+        }}
+      >
+        {expanded ? <Minimize2 className="size-5" aria-hidden /> : <Maximize2 className="size-5" aria-hidden />}
+      </button>
       {watermarkEmail && (
         <div className="absolute bottom-2 right-2 pointer-events-none select-none text-white/40 text-xs font-mono bg-black/30 px-2 py-1 rounded">
           {watermarkEmail}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -13,6 +13,8 @@ import { VoiceRecorder } from "@/components/homework/VoiceRecorder";
 import { uploadFeedbackVoice, removeFeedbackVoice } from "@/lib/homeworkAudio";
 import { notifyGradeVoice } from "@/lib/teacherApi";
 import { reportClientError } from "@/lib/beacon";
+import { Lightbox } from "@/components/teacher/GradePhoto";
+import { useMiniApp } from "@/lib/telegram/MiniAppContext";
 import { rowsBeyondPage } from "@/lib/queuePage";
 
 /* Mission Control (design A) with the cross-group grading queue (design B).
@@ -750,6 +752,8 @@ function QueueCard({
   const [showFb, setShowFb] = useState(false);
   const [showPrompt, setShowPrompt] = useState(false);
   const [lightbox, setLightbox] = useState(false);
+  const closeLightbox = useCallback(() => setLightbox(false), []);
+  const { webApp } = useMiniApp();
   // The picked score. Picking never grades — only the Send button does (TUI-7: a tap on a score used to grade at
   // once, and the next student's card then slid under the finger).
   const [pick, setPick] = useState<number | null>(null);
@@ -851,11 +855,8 @@ function QueueCard({
         <>
           <img src={item.submitted_image_url} alt="" loading="lazy" onClick={() => setLightbox(true)}
             className="mt-2 h-24 rounded-md border object-cover cursor-zoom-in" />
-          {lightbox && (
-            <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 cursor-zoom-out" onClick={() => setLightbox(false)}>
-              <img src={item.submitted_image_url} alt="" className="max-h-full max-w-full rounded-lg" />
-            </div>
-          )}
+          {/* the shared pinch-zoom viewer (GradePhoto.tsx) — this popup used to have no zoom at all */}
+          {lightbox && <Lightbox src={item.submitted_image_url} alt="Uy vazifasi" onClose={closeLightbox} webApp={webApp} />}
         </>
       )}
 

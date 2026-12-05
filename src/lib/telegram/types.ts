@@ -42,6 +42,10 @@ export interface TgWebApp {
   openLink?(url: string, options?: { try_instant_view?: boolean }): void;
   /** The UNSIGNED view of initData (display hints only — the server trusts the signed initData alone). */
   initDataUnsafe?: { user?: { id?: number; allows_write_to_pm?: boolean } };
+  /** Bot API 8.0+: the Mini App covers the whole device screen (Telegram's header hidden). */
+  requestFullscreen?(): void;
+  exitFullscreen?(): void;
+  isFullscreen?: boolean;
   /** Bot API 6.9+: ask the user to let the bot message them; the callback says whether they allowed it. */
   requestWriteAccess?(callback?: (granted: boolean) => void): void;
 }
