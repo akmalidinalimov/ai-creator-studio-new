@@ -10048,7 +10048,8 @@ Deno.serve(async (req) => {
       // removed otherwise. Approved requests / admin adds are never touched. Independent of the course logic below.
       try {
         const gate = gateFor(await loadGatedConfig(admin), Number(cm?.chat?.id));
-        if (gate && classifyChatMember(cm) === "self_join") await onSelfJoin(gatedDeps(admin), gate, cm.new_chat_member.user);
+        // removal is OFF unless the channel opts in (remove_non_members) — owner 2026-12-05: non-members are left alone
+        if (gate?.remove_non_members && classifyChatMember(cm) === "self_join") await onSelfJoin(gatedDeps(admin), gate, cm.new_chat_member.user);
       } catch (e) {
         await logHealthOnce(admin, "gated_channel_failed", `cm:${cm?.new_chat_member?.user?.id}`,
           { step: "self_join", error: String(e).slice(0, 200) }, { source: "telegram-bot-webhook" });
