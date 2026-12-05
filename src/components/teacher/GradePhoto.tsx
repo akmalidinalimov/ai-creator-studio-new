@@ -5,6 +5,8 @@ import { Skeleton } from "@/components/ui-kit";
 import { cn } from "@/lib/utils";
 import { useMiniApp } from "@/lib/telegram/MiniAppContext";
 import { resolveSubmissionMedia, fetchSubmissionMediaBlob, type ResolvedMedia, type QueueMedia } from "@/lib/teacherApi";
+import { clampPan, isTap, pinchStep, zoomAt, type View } from "@/lib/mediaGeometry";
+import { useTelegramBackOverride } from "@/lib/telegram/useTelegramBackButton";
 
 /**
  * GradePhoto — the submitted homework media for one grading card.
@@ -430,12 +432,17 @@ function DegradedCard({ hint, href, webApp, small }: { hint: string; href?: stri
   );
 }
 
-const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
-const dist = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
+type Pt = { x: number; y: number };
+const midDist = (a: Pt, b: Pt) => ({ mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, dist: Math.hypot(a.x - b.x, a.y - b.y) });
 
-// Full-screen zoomable lightbox (portal to <body>). Pointer-events pinch + pan; double-tap toggles
-// 1× ↔ 2.5×. Self-contained (no external lib) so typecheck/build stay clean.
-function Lightbox({
+// Full-screen zoomable lightbox (portal to <body>). 2026-12-05 rewrite — teachers: "pinch-zoom jumps and gets too
+// close". The old handlers (a) lived on the <img> only, so a second finger landing beside a small image was never
+// counted; (b) scaled about the image centre, so the spot under the fingers slid away ("jumping"); (c) let the two
+// finger-lifts of a pinch register as a DOUBLE-TAP, snapping to 2.5x ("too close"); (d) closed the viewer when a
+// finger lifted on the backdrop mid-gesture. Now every pointer is tracked on the full-screen layer, zoom stays under
+// the fingers (mediaGeometry.ts, unit-tested), a pinch is never a tap, pans are clamped, and only a real tap on the
+// backdrop (or ✕ / Telegram's ←) closes it. Double-tap toggles 1x ↔ 2.5x at the tapped point.
+export function Lightbox({
   src,
   alt,
   onClose,
@@ -446,15 +453,18 @@ function Lightbox({
   onClose: () => void;
   webApp: ReturnType<typeof useMiniApp>["webApp"];
 }) {
-  const [scale, setScale] = useState(1);
-  const [tx, setTx] = useState(0);
-  const [ty, setTy] = useState(0);
-  const pointers = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const lastDist = useRef<number | null>(null);
-  const lastTap = useRef(0);
+  const [view, setView] = useState<View>({ scale: 1, tx: 0, ty: 0 });
+  const [active, setActive] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const pts = useRef<Map<number, Pt>>(new Map());
+  const pinch = useRef<{ mid: Pt; dist: number } | null>(null);
+  const gest = useRef({ start: 0, moved: 0, multi: false, down: { x: 0, y: 0 }, onImage: false });
+  const lastTap = useRef<{ t: number; x: number; y: number } | null>(null);
+  useTelegramBackOverride(true, onClose);
 
   useEffect(() => {
-    webApp?.disableVerticalSwipes?.();
+    try { webApp?.disableVerticalSwipes?.(); } catch { /* ignore */ }
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
@@ -462,98 +472,115 @@ function Lightbox({
     };
     window.addEventListener("keydown", onKey);
     return () => {
-      webApp?.disableVerticalSwipes?.();
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", onKey);
     };
   }, [webApp, onClose]);
 
+  const geo = () => {
+    const b = boxRef.current?.getBoundingClientRect();
+    const img = imgRef.current;
+    return {
+      c: b ? { x: b.left + b.width / 2, y: b.top + b.height / 2 } : { x: 0, y: 0 },
+      screen: { w: b?.width ?? 0, h: b?.height ?? 0 },
+      img: { w: img?.offsetWidth ?? 0, h: img?.offsetHeight ?? 0 },
+    };
+  };
+  const fit = (v: View) => { const g = geo(); return clampPan(v, g.img, g.screen); };
+
   const onPointerDown = (e: React.PointerEvent) => {
-    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
-    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if ((e.target as Element).closest?.("[data-lb-close]")) return; // the ✕ button handles its own click
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    pts.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.current.size === 1) {
+      gest.current = { start: Date.now(), moved: 0, multi: false, down: { x: e.clientX, y: e.clientY },
+                       onImage: e.target === imgRef.current };
+    } else {
+      gest.current.multi = true;
+      const [a, b] = [...pts.current.values()];
+      pinch.current = midDist(a, b);
+    }
+    setActive(true);
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
-    if (!pointers.current.has(e.pointerId)) return;
-    const prev = pointers.current.get(e.pointerId)!;
-    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    const pts = [...pointers.current.values()];
-    if (pts.length >= 2) {
-      const d = dist(pts[0], pts[1]);
-      if (lastDist.current != null && lastDist.current > 0) {
-        setScale((s) => clamp(s * (d / lastDist.current!), 1, 5));
-      }
-      lastDist.current = d;
-    } else if (pts.length === 1 && scale > 1) {
-      setTx((t) => t + (e.clientX - prev.x));
-      setTy((t) => t + (e.clientY - prev.y));
+    const prev = pts.current.get(e.pointerId);
+    if (!prev) return;
+    const cur = { x: e.clientX, y: e.clientY };
+    pts.current.set(e.pointerId, cur);
+    if (pts.current.size >= 2) {
+      const [a, b] = [...pts.current.values()];
+      const next = midDist(a, b);
+      const from = pinch.current;
+      if (from) setView((v) => fit(pinchStep(v, from, next, geo().c)));
+      pinch.current = next;
+    } else {
+      gest.current.moved = Math.max(gest.current.moved, Math.hypot(cur.x - gest.current.down.x, cur.y - gest.current.down.y));
+      const dx = cur.x - prev.x, dy = cur.y - prev.y;
+      setView((v) => (v.scale > 1 ? fit({ ...v, tx: v.tx + dx, ty: v.ty + dy }) : v));
     }
   };
 
-  const endPointer = (e: React.PointerEvent) => {
-    pointers.current.delete(e.pointerId);
-    if (pointers.current.size < 2) lastDist.current = null;
-    setScale((s) => {
-      if (s <= 1.02) {
-        setTx(0);
-        setTy(0);
-        return 1;
-      }
-      return s;
-    });
-  };
-
-  const onImgClick = (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const endPointer = (e: React.PointerEvent, cancelled: boolean) => {
+    if (!pts.current.delete(e.pointerId)) return;
+    if (pts.current.size < 2) pinch.current = null;
+    if (pts.current.size > 0) return; // the gesture ends when the LAST finger lifts
+    setActive(false);
+    const g = gest.current;
+    if (cancelled || !isTap({ ms: Date.now() - g.start, moved: g.moved, wasMulti: g.multi })) {
+      lastTap.current = null;
+      return;
+    }
     const now = Date.now();
-    if (now - lastTap.current < 300) {
-      if (scale > 1) {
-        setScale(1);
-        setTx(0);
-        setTy(0);
-      } else {
-        setScale(2.5);
-      }
+    const lt = lastTap.current;
+    if (lt && now - lt.t < 300 && Math.hypot(e.clientX - lt.x, e.clientY - lt.y) < 30) {
+      lastTap.current = null;
+      setView((v) => (v.scale > 1 ? { scale: 1, tx: 0, ty: 0 } : fit(zoomAt(v, 2.5, { x: e.clientX, y: e.clientY }, geo().c))));
+      return;
     }
-    lastTap.current = now;
+    lastTap.current = { t: now, x: e.clientX, y: e.clientY };
+    // a single real tap on the dark backdrop (not the photo) closes the viewer — only when not zoomed in
+    if (!g.onImage && view.scale <= 1) onClose();
   };
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 animate-fade-in"
+      ref={boxRef}
+      className="fixed inset-0 z-[60] flex items-center justify-center overflow-hidden bg-black/90 animate-fade-in"
       style={{ touchAction: "none" }}
-      onClick={onClose}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={(e) => endPointer(e, false)}
+      onPointerCancel={(e) => endPointer(e, true)}
       role="dialog"
       aria-modal="true"
       aria-label={alt}
     >
       <button
         type="button"
+        data-lb-close
         onClick={(e) => {
           e.stopPropagation();
           onClose();
         }}
         aria-label="Yopish"
         className="absolute right-3 top-3 z-10 grid size-10 place-items-center rounded-full bg-white/12 text-white backdrop-blur-sm"
-        style={{ top: "calc(env(safe-area-inset-top) + 0.75rem)" }}
+        style={{ top: "calc(max(var(--tg-safe-area-top, 0px), env(safe-area-inset-top, 0px)) + 0.75rem)" }}
       >
         <X className="size-5" />
       </button>
       <img
+        ref={imgRef}
         src={src}
         alt={alt}
         draggable={false}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={endPointer}
-        onPointerCancel={endPointer}
-        onClick={onImgClick}
-        className={cn("max-h-full max-w-full select-none object-contain")}
+        className="max-h-full max-w-full select-none object-contain"
         style={{
-          transform: `translate(${tx}px, ${ty}px) scale(${scale})`,
-          transition: pointers.current.size ? "none" : "transform 120ms ease-out",
+          transform: `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})`,
+          transition: active ? "none" : "transform 140ms ease-out",
           touchAction: "none",
-          cursor: scale > 1 ? "grab" : "zoom-in",
+          cursor: view.scale > 1 ? "grab" : "zoom-in",
+          willChange: "transform",
         }}
       />
     </div>,
