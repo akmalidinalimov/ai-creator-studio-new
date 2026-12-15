@@ -292,6 +292,9 @@
       "errTooLarge": "File too large. Images up to {{photo}}MB, video and files up to {{video}}MB.",
       "errTelegramPost": "Couldn't send to Telegram. Please try again.",
       "errBatchTooLarge": "These files are too large together. Choose fewer or smaller files.",
+      "errUnreadable": "Your phone did not hand over this file: {{names}}. Pick it from the gallery again.",
+      "unnamedFile": "file",
+      "preparing": "Preparing files…",
       "errInProgress": "Your homework is still uploading — please wait.",
       "partialUpload": "{{posted}} of {{total}} uploaded. Please re-send the rest."
     }

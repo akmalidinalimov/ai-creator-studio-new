@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { formatFileSize, homeworkFileKind, homeworkMaxBytes, HW_MAX_PHOTO_BYTES, pickedKind } from "./homeworkFiles";
+import {
+  formatFileSize, homeworkFileKind, homeworkMaxBytes, HW_MAX_ITEMS, HW_MAX_PHOTO_BYTES, HW_MAX_TOTAL_BYTES, pickedKind,
+  readBytes, shouldRetryAfterDrop, snapshotFile,
+} from "./homeworkFiles";
 import { pickPrompt } from "./homeworkBrief";
 
 describe("homework files (mirror of submit-homework/media.ts)", () => {
@@ -70,5 +73,39 @@ describe("isFunctionNetworkError — the REAL functions-js errors", () => {
     // an HTTP answer (e.g. 409 already_graded) is NOT — the app reads its code instead
     expect(isFunctionNetworkError(new FunctionsHttpError(new Response("{}", { status: 409 })))).toBe(false);
     expect(isFunctionNetworkError(null)).toBe(false);
+  });
+});
+
+// 2026-12-15 incident: 45 uploads by 18 students died 1–4 s after "Yuborish" with "Failed to fetch" and never
+// reached the server. A picked file the phone stops serving (Android content grant gone / the file changed) makes the
+// whole multipart upload fail instantly; a copy read into memory at pick time keeps working. Reproduced in Chromium.
+describe("snapshotFile — picked files are copied into memory at pick time", () => {
+  it("returns an in-memory File with the same bytes, name and type", async () => {
+    const src = new File([new Uint8Array([1, 2, 3])], "a.mp4", { type: "video/mp4" });
+    const snap = await snapshotFile(src, "a.mp4", "video/mp4");
+    expect(snap).not.toBe(src);
+    expect(snap.name).toBe("a.mp4");
+    expect(snap.type).toBe("video/mp4");
+    expect(Array.from(new Uint8Array(await readBytes(snap)))).toEqual([1, 2, 3]);
+  });
+  it("throws when the phone will not give the file (so the student is told at once, by name)", async () => {
+    const gone = { size: 3, type: "image/jpeg", arrayBuffer: () => Promise.reject(new DOMException("NotReadableError")) } as unknown as Blob;
+    await expect(snapshotFile(gone, "x.jpg", "image/jpeg")).rejects.toBeTruthy();
+  });
+});
+
+describe("limits (owner 2026-12-15: up to 20 files)", () => {
+  it("20 files, 150 MB per submission (what submit-homework can hold)", () => {
+    expect(HW_MAX_ITEMS).toBe(20);
+    expect(HW_MAX_TOTAL_BYTES).toBe(150 * 1024 * 1024);
+  });
+});
+
+describe("shouldRetryAfterDrop — one automatic resend, only for a drop that came before the upload could finish", () => {
+  it("a fast drop is retried; a long one is only checked (the server may already have it)", () => {
+    expect(shouldRetryAfterDrop(1_500)).toBe(true);
+    expect(shouldRetryAfterDrop(19_999)).toBe(true);
+    expect(shouldRetryAfterDrop(20_000)).toBe(false);
+    expect(shouldRetryAfterDrop(95_000)).toBe(false);
   });
 });

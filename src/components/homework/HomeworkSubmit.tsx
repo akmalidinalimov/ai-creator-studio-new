@@ -20,7 +20,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import type { AssignableItem } from "@/lib/homeworkAssignable";
 import {
-  formatFileSize, HW_MAX_ITEMS, HW_MAX_PHOTO_BYTES, HW_MAX_VIDEO_BYTES, homeworkMaxBytes, pickedKind, waitForSubmission, isFunctionNetworkError,
+  formatFileSize, HW_MAX_ITEMS, HW_MAX_PHOTO_BYTES, HW_MAX_TOTAL_BYTES, HW_MAX_VIDEO_BYTES, homeworkMaxBytes, pickedKind,
+  shouldRetryAfterDrop, snapshotFile, waitForSubmission, isFunctionNetworkError,
   type HomeworkFileKind,
 } from "@/lib/homeworkFiles";
 
@@ -47,7 +48,10 @@ import {
 const MAX_ITEMS = HW_MAX_ITEMS; // mirrors submit-homework's MAX_ITEMS
 const mb = (n: number) => Math.round(n / (1024 * 1024));
 
-// previewUrl only for photos / videos ("" for a document: it's shown as a name + size tile)
+// previewUrl only for photos / videos ("" for a document: it's shown as a name + size tile).
+// `file` is an IN-MEMORY copy taken at pick time (photos already downscaled) — never the phone's own file. 2026-12-15:
+// a File pointing at the phone's storage made the whole upload fail in 1–4 s when Android stopped serving it
+// (45 uploads, 18 students); see snapshotFile in src/lib/homeworkFiles.ts.
 type PickedItem = { id: string; file: File; previewUrl: string; kind: HomeworkFileKind };
 
 // Client-side downscale before upload — keeps mobile uploads fast and photos comfortably under Telegram's
@@ -162,6 +166,7 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
   const [items, setItems] = useState<PickedItem[]>([]);
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [preparing, setPreparing] = useState(0); // picked files still being copied into memory
   // after the upload: "received" → waiting for it to be in the topic, or a dropped connection → checking it arrived
   const [waitLabel, setWaitLabel] = useState<"" | "placing" | "verifying">("");
   const [needTopicFallback, setNeedTopicFallback] = useState(false); // a file was too big for the bot
@@ -217,43 +222,60 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
     });
   };
 
-  const onFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+  const onFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const list = Array.from(e.target.files || []);
     e.target.value = ""; // allow re-picking the same file later
     if (!list.length) return;
 
-    const picked: PickedItem[] = [];
+    const room = MAX_ITEMS - itemsRef.current.length;
+    if (room <= 0) { toast.error(t("homework.picker.tooManyImages", { max: MAX_ITEMS })); return; }
+    if (list.length > room) toast.error(t("homework.picker.tooManyImages", { max: MAX_ITEMS }));
+
+    let total = itemsRef.current.reduce((n, it) => n + it.file.size, 0);
     let tooBig = false;
+    let overTotal = false;
+    const unreadable: string[] = [];
 
-    for (const f of list) {
-      // Any file is accepted: a photo / video is sent as one, everything else as a document (PDF, Word, …).
-      const kind = pickedKind(f.type);
-      // Telegram's bot ceilings are hard — reject here with a clear message instead of failing mid-upload. A big
-      // photo is downscaled before upload (and if that fails, the server sends it as a file, up to 50 MB).
-      const cap = kind === "photo" ? homeworkMaxBytes("document") : homeworkMaxBytes(kind);
-      if (f.size > cap) { tooBig = true; continue; }
-      picked.push({
-        id: crypto.randomUUID(),
-        file: f,
-        previewUrl: kind === "document" ? "" : URL.createObjectURL(f),
-        kind,
-      });
-    }
-
-    if (picked.length) {
-      setItems((prev) => {
-        const room = MAX_ITEMS - prev.length;
-        if (room <= 0) {
-          for (const it of picked) if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
-          toast.error(t("homework.picker.tooManyImages", { max: MAX_ITEMS }));
-          return prev;
+    setPreparing((n) => n + 1);
+    try {
+      for (const f of list.slice(0, room)) {
+        // Any file is accepted: a photo / video is sent as one, everything else as a document (PDF, Word, …).
+        const kind = pickedKind(f.type);
+        // Telegram's bot ceilings are hard — reject here with a clear message instead of failing mid-upload. A big
+        // photo is downscaled first (and if that fails, the server sends it as a file, up to 50 MB).
+        const cap = kind === "photo" ? homeworkMaxBytes("document") : homeworkMaxBytes(kind);
+        if (f.size > cap) { tooBig = true; continue; }
+        // Copy it into memory NOW, while the phone still serves it (snapshotFile). A photo is downscaled on the way.
+        let file: File;
+        try {
+          if (kind === "photo") {
+            const blob = await compressHomeworkImage(f);
+            file = await snapshotFile(blob, `homework.${extForBlob(blob, f.name)}`, blob.type || f.type || "image/jpeg");
+          } else {
+            file = await snapshotFile(f, f.name || (kind === "video" ? "homework.mp4" : "homework.pdf"), f.type);
+          }
+        } catch {
+          unreadable.push(f.name || t("homework.picker.unnamedFile"));
+          reportClientError({ type: "other", message: "hw_file_unreadable", route: "/homework",
+            extra: { assignment_id: assignment.assignment_id, kind, bytes: f.size, mime: f.type || "" } });
+          continue;
         }
-        const kept = picked.slice(0, room);
-        for (const it of picked.slice(room)) if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
-        if (picked.length > room) toast.error(t("homework.picker.tooManyImages", { max: MAX_ITEMS }));
-        return [...prev, ...kept];
-      });
+        if (total + file.size > HW_MAX_TOTAL_BYTES) { overTotal = true; continue; }
+        total += file.size;
+        const item: PickedItem = {
+          id: crypto.randomUUID(), file, kind,
+          previewUrl: kind === "document" ? "" : URL.createObjectURL(file),
+        };
+        setItems((prev) => {
+          if (prev.length >= MAX_ITEMS) { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl); return prev; }
+          return [...prev, item];
+        });
+      }
+    } finally {
+      setPreparing((n) => n - 1);
     }
+    if (unreadable.length) toast.error(t("homework.picker.errUnreadable", { names: unreadable.join(", ") }));
+    if (overTotal) toast.error(t("homework.picker.errBatchTooLarge"));
     if (tooBig) {
       setNeedTopicFallback(true); // surface the "post it in your topic" card for the oversize file
       toast.error(t("homework.picker.errTooLarge", { photo: mb(HW_MAX_PHOTO_BYTES), video: mb(HW_MAX_VIDEO_BYTES) }));
@@ -264,8 +286,11 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
     if (!items.length || submitting) return;
     setSubmittingTracked(true);
     const startedAt = Date.now();
-    const kinds = itemsRef.current.map((it) => it.kind);
+    // client-beacon keeps only flat values, so the kinds travel as one string ("photo,photo,video")
+    const kinds = itemsRef.current.map((it) => it.kind).join(",");
     const bytes = itemsRef.current.reduce((n, it) => n + it.file.size, 0);
+    const count = itemsRef.current.length;
+    let retried = false;
     // this assignment's row BEFORE the upload (server time): what "it arrived" is compared against
     const readSubmittedAt = async (): Promise<string | null> => {
       const { data: row, error: rowErr } = await supabase.from("homework_submissions")
@@ -284,17 +309,25 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
       const trimmedNote = note.trim();
       if (trimmedNote) fd.append("submitted_text", trimmedNote);
       if (resubmit) fd.append("resubmit", "true");
-      for (const it of itemsRef.current) {
-        if (it.kind === "photo") {
-          const blob = await compressHomeworkImage(it.file);
-          const ext = extForBlob(blob, it.file.name);
-          fd.append("files", new File([blob], `homework.${ext}`, { type: blob.type || it.file.type || "image/jpeg" }));
-        } else {
-          fd.append("files", it.file, it.file.name || (it.kind === "video" ? "homework.mp4" : "homework.pdf"));
+      // Already in memory and downscaled at pick time (onFileChange) — nothing here reads the phone's storage.
+      for (const it of itemsRef.current) fd.append("files", it.file, it.file.name);
+
+      const send = () => supabase.functions.invoke("submit-homework", { body: fd });
+      let sendStarted = Date.now();
+      let { data, error } = await send();
+      // A drop that came before the upload could have finished, with no row yet: resend once (the files are in memory,
+      // so a second try is cheap). A long drop is only checked below — the server may already be posting it.
+      if (isFunctionNetworkError(error)) {
+        const sendMs = Date.now() - sendStarted;
+        if (shouldRetryAfterDrop(sendMs) && !(await arrived(0))) {
+          retried = true;
+          await new Promise((r) => setTimeout(r, 1500));
+          sendStarted = Date.now();
+          ({ data, error } = await send());
+          reportClientError({ type: "other", message: isFunctionNetworkError(error) ? "hw_upload_retry_failed" : "hw_upload_retry_ok",
+            route: "/homework", extra: { assignment_id: assignment.assignment_id, kinds, count, bytes, first_send_ms: sendMs } });
         }
       }
-
-      const { data, error } = await supabase.functions.invoke("submit-homework", { body: fd });
       // A dropped connection (no HTTP answer: functions-js FunctionsFetchError, whose `context` is the TypeError — not a
       // Response): the server may well have it — check before saying it failed.
       const isNetwork = isFunctionNetworkError(error);
@@ -305,7 +338,7 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
         if (ok) {
           toast.success(t("homework.picker.submitSuccess"));
           reportClientError({ type: "other", message: "hw_upload_arrived_after_drop", route: "/homework",
-            extra: { assignment_id: assignment.assignment_id, kinds, bytes, ms: Date.now() - startedAt } });
+            extra: { assignment_id: assignment.assignment_id, kinds, count, bytes, retried, ms: Date.now() - startedAt } });
           resetForm();
           onDone();
           return;
@@ -314,7 +347,7 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
         setNeedTopicFallback(true);
         toast.error(t("homework.picker.errNetwork"));
         reportClientError({ type: "other", message: "hw_upload_network_failed", route: "/homework",
-          extra: { assignment_id: assignment.assignment_id, kinds, bytes, ms: Date.now() - startedAt } });
+          extra: { assignment_id: assignment.assignment_id, kinds, count, bytes, retried, ms: Date.now() - startedAt } });
         return;
       }
       if (error) {
@@ -329,6 +362,18 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
           setConfirmResubmitOpen(true); // selection stays intact
           return;
         }
+        // The resend met the first attempt still being posted (its claim): it did arrive after all — wait for the row.
+        if (retried && code === "submit_in_progress") {
+          setWaitLabel("placing");
+          const ok = await arrived(120_000);
+          setWaitLabel("");
+          if (ok) { toast.success(t("homework.picker.submitSuccess")); resetForm(); onDone(); return; }
+          setNeedTopicFallback(true);
+          toast.error(t("homework.picker.notConfirmed"));
+          reportClientError({ type: "other", message: "hw_upload_not_confirmed", route: "/homework",
+            extra: { assignment_id: assignment.assignment_id, kinds, count, bytes, retried, ms: Date.now() - startedAt } });
+          return;
+        }
         // Always leave an escape hatch: for a topic mis-config AND for a failed Telegram post (bot lacks
         // posting rights / topic closed), retrying in-app won't self-heal — show the "post it yourself" card.
         if (code === "topic_not_configured" || code === "no_group" || code === "telegram_post_failed") {
@@ -339,7 +384,7 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
         // server-side (admin_actions 'homework_refused_course_closed'), so it is not a client error.
         if (code !== "already_graded" && code !== "course_closed") {
           reportClientError({ type: "other", message: `hw_submit_refused:${code || "unknown"}`, route: "/homework",
-            extra: { assignment_id: assignment.assignment_id, kinds, bytes } });
+            extra: { assignment_id: assignment.assignment_id, kinds, count, bytes, retried } });
         }
         return;
       }
@@ -359,7 +404,7 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
           setNeedTopicFallback(true);
           toast.error(t("homework.picker.notConfirmed"));
           reportClientError({ type: "other", message: "hw_upload_not_confirmed", route: "/homework",
-            extra: { assignment_id: assignment.assignment_id, kinds, bytes, ms: Date.now() - startedAt } });
+            extra: { assignment_id: assignment.assignment_id, kinds, count, bytes, retried, ms: Date.now() - startedAt } });
         }
         return;
       }
@@ -396,9 +441,9 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
         accept="image/*,video/*"
         multiple
         className="hidden"
-        onChange={onFileChange}
+        onChange={(e) => void onFileChange(e)}
       />
-      <input ref={docInputRef} type="file" accept="*/*" multiple className="hidden" onChange={onFileChange} />
+      <input ref={docInputRef} type="file" accept="*/*" multiple className="hidden" onChange={(e) => void onFileChange(e)} />
 
       {items.length > 0 ? (
         <div className="grid grid-cols-3 gap-2">
@@ -527,12 +572,13 @@ export default function HomeworkSubmit({ assignment, onDone, onSubmittingChange,
       <Button
         variant="primary"
         block
-        disabled={!items.length || submitting}
+        disabled={!items.length || submitting || preparing > 0}
         onClick={() => void submitHomework(false)}
         className="mt-4"
       >
-        {submitting ? <Loader2 className="size-4 animate-spin" /> : <Upload className="size-4" />}
-        {waitLabel ? t(`homework.picker.${waitLabel}`) : submitting ? t("homework.picker.submitting") : t("homework.picker.submitCta")}
+        {submitting || preparing > 0 ? <Loader2 className="size-4 animate-spin" /> : <Upload className="size-4" />}
+        {waitLabel ? t(`homework.picker.${waitLabel}`) : submitting ? t("homework.picker.submitting")
+          : preparing > 0 ? t("homework.picker.preparing") : t("homework.picker.submitCta")}
       </Button>
 
       <AlertDialog open={confirmResubmitOpen} onOpenChange={setConfirmResubmitOpen}>

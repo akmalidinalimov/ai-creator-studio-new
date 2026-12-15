@@ -9,7 +9,7 @@
 
 export type HomeworkFileKind = "photo" | "video" | "document";
 
-export const MAX_ITEMS = 10;
+export const MAX_ITEMS = 20; // owner 2026-12-15 (was 10); every file is posted on its own, so no album limit applies
 export const MAX_PHOTO_BYTES = 10 * 1024 * 1024;    // sendPhoto
 export const MAX_VIDEO_BYTES = 50 * 1024 * 1024;    // sendVideo (multipart upload by a bot)
 export const MAX_DOCUMENT_BYTES = 50 * 1024 * 1024; // sendDocument (multipart upload by a bot)
