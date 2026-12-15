@@ -2,6 +2,7 @@ import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
   type AssignmentRow,
   chooseGuessLeaf,
+  pickIsHonorable,
   computeLeaves,
   displayStepNumber,
   pickNextLeaf,
@@ -225,4 +226,41 @@ Deno.test("chooseGuessLeaf: every module with a task is locked → the unfiltere
 
 Deno.test("chooseGuessLeaf: no leaves → null", () => {
   assertEquals(chooseGuessLeaf({ leaves: [], moduleOrder: order, blocked: new Set(), subs: [], currentModuleId: M1 }), null);
+});
+
+// pickedModuleId — the module the student TAPPED in the picker before it expired (2026-12-15 incident: a student
+// tapped module 3 three times, never tapped the task, and the sweep filed homework 3 under module 4 — her "current
+// module" by last-watched lesson. 23 such posts / 19 students in 60 days). A tapped module beats every heuristic.
+Deno.test("chooseGuessLeaf: the tapped module wins over the current module", () => {
+  const g = chooseGuessLeaf({ leaves: course, moduleOrder: order, blocked: new Set(), subs: [],
+    currentModuleId: M3, pickedModuleId: M2 });
+  assertEquals(g?.id, "m2t1");
+});
+
+Deno.test("chooseGuessLeaf: inside the tapped module, the first ungraded task", () => {
+  const g = chooseGuessLeaf({ leaves: course, moduleOrder: order, blocked: new Set(),
+    subs: [{ assignment_id: "m2t1", score: 9 }], currentModuleId: M3, pickedModuleId: M2 });
+  assertEquals(g?.id, "m2t2");
+});
+
+Deno.test("chooseGuessLeaf: tapped module all graded → its last task (the caller asks about a resubmission), never another module", () => {
+  const g = chooseGuessLeaf({ leaves: course, moduleOrder: order, blocked: new Set(),
+    subs: [{ assignment_id: "m2t1", score: 9 }, { assignment_id: "m2t2", score: 8 }], currentModuleId: M3, pickedModuleId: M2 });
+  assertEquals(g?.id, "m2t2");
+});
+
+Deno.test("chooseGuessLeaf: a tapped module that is locked or has no task falls back to the usual guess", () => {
+  const locked = chooseGuessLeaf({ leaves: course, moduleOrder: order, blocked: new Set([M2]), subs: [],
+    currentModuleId: M3, pickedModuleId: M2 });
+  assertEquals(locked?.id, "m3t1");
+  const empty = chooseGuessLeaf({ leaves: course, moduleOrder: order, blocked: new Set(), subs: [],
+    currentModuleId: M3, pickedModuleId: "mod-with-no-task" });
+  assertEquals(empty?.id, "m3t1");
+});
+
+Deno.test("pickIsHonorable: only an open module with a task counts (the never-fires detector keys on it)", () => {
+  assertEquals(pickIsHonorable(course, new Set(), M2), true);
+  assertEquals(pickIsHonorable(course, new Set([M2]), M2), false);
+  assertEquals(pickIsHonorable(course, new Set(), "mod-with-no-task"), false);
+  assertEquals(pickIsHonorable(course, new Set(), null), false);
 });
