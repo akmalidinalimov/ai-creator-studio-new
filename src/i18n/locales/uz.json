@@ -292,6 +292,9 @@
       "errAuth": "Sessiya muddati tugagan. Qaytadan kiring.",
       "errGeneric": "Xatolik yuz berdi. Qaytadan urinib ko'ring.",
       "errBatchTooLarge": "Fayllar hajmi juda katta. Kamroq yoki kichikroq fayl tanlang.",
+      "errUnreadable": "Telefon bu faylni bermadi: {{names}}. Uni galereyadan qayta tanlang.",
+      "unnamedFile": "fayl",
+      "preparing": "Fayllar tayyorlanmoqda…",
       "errInProgress": "Vazifangiz yuborilmoqda — biroz kuting.",
       "partialUpload": "{{total}} tadan {{posted}} tasi yuborildi. Qolganini qayta yuboring."
     }

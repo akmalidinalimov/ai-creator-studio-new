@@ -11,7 +11,7 @@ import { taughtScope } from "./teacher-scope.ts";
 import { botVoiceKey, recordGradeCardSkipped, recordGradeVoiceSkipped } from "../_shared/grade-card-signals.ts";
 import {
   type AutoRegisterSource, isRealReply, isRegisteredHomeworkTopic, mergeCappedMedia, recordAutoRegisterFailed,
-  recordCaptureFailed, recordCaptureSkipped, recordGuestWaitingForSales, recordPendingAppendDrop,
+  recordCaptureFailed, recordCaptureSkipped, recordGuestWaitingForSales, recordPendingAppendDrop, SUBMISSION_MEDIA_CAP,
 } from "./capture-signals.ts";
 import {
   courseToken, findOwnHomeworkTopic, homeworkTopicGroupIds, type OtherCoursePath, otherCourseTask,
@@ -476,7 +476,7 @@ const T = {
     pkExistingAsk: (lbl: string, n: number, gradeLine: string) => `📎 <b>${lbl}</b> — bu vazifaga allaqachon topshirilgan (${n} ta fayl).${gradeLine}\nNima qilamiz?`,
     pkAddFiles: "➕ Fayl qo'shish (avvalgisiga)",
     pkAppended: (lbl: string, n: number) => `✅ <b>${lbl}</b> — fayl qo'shildi (jami ${n} ta).`,
-    pkCapDropped: (n: number) => `⚠️ ${n} ta fayl qo'shilmadi: bitta vazifaga jami 10 tagacha fayl qabul qilinadi.`,
+    pkCapDropped: (n: number) => `⚠️ ${n} ta fayl qo'shilmadi: bitta vazifaga jami ${SUBMISSION_MEDIA_CAP} tagacha fayl qabul qilinadi.`,
     pkAutoResubAsk: (lbl: string, sc: number, mx: number) => `⏳ Vazifa tanlanmadi. <b>${lbl}</b> allaqachon baholangan: <b>${sc}/${mx}</b>.
 Bu uning yangi varianti bo'lsa — «🔄 Ha, qayta topshirish» ni bosing (eski baho bekor qilinadi). Boshqa vazifa bo'lsa — «📋 Boshqa vazifa» ni bosing.
 <i>15 daqiqada tanlanmasa, bu post hech qaysi vazifaga qo'shilmaydi.</i>`,
@@ -806,7 +806,7 @@ Bu uning yangi varianti bo'lsa — «🔄 Ha, qayta topshirish» ni bosing (eski
     pkExistingAsk: (lbl: string, n: number, gradeLine: string) => `📎 <b>${lbl}</b> — по этому заданию уже сдано (${n} файл(ов)).${gradeLine}\nЧто делаем?`,
     pkAddFiles: "➕ Добавить файл (к прежней сдаче)",
     pkAppended: (lbl: string, n: number) => `✅ <b>${lbl}</b> — файл добавлен (всего ${n}).`,
-    pkCapDropped: (n: number) => `⚠️ Не добавлено файлов: ${n} — к одному заданию принимается не больше 10 файлов.`,
+    pkCapDropped: (n: number) => `⚠️ Не добавлено файлов: ${n} — к одному заданию принимается не больше ${SUBMISSION_MEDIA_CAP} файлов.`,
     pkAutoResubAsk: (lbl: string, sc: number, mx: number) => `⏳ Задание не выбрано. <b>${lbl}</b> уже оценено: <b>${sc}/${mx}</b>.
 Если это новая версия — нажмите «🔄 Да, пересдать» (старая оценка сбросится). Если это другое задание — нажмите «📋 Другое задание».
 <i>Если ничего не выбрать за 15 минут, пост не будет прикреплён ни к одному заданию.</i>`,
@@ -1127,7 +1127,7 @@ Bu uning yangi varianti bo'lsa — «🔄 Ha, qayta topshirish» ni bosing (eski
     pkExistingAsk: (lbl: string, n: number, gradeLine: string) => `📎 <b>${lbl}</b> — you already submitted this task (${n} file(s)).${gradeLine}\nWhat shall we do?`,
     pkAddFiles: "➕ Add file (to the existing one)",
     pkAppended: (lbl: string, n: number) => `✅ <b>${lbl}</b> — file added (${n} total).`,
-    pkCapDropped: (n: number) => `⚠️ ${n} file(s) not added: one task accepts at most 10 files.`,
+    pkCapDropped: (n: number) => `⚠️ ${n} file(s) not added: one task accepts at most ${SUBMISSION_MEDIA_CAP} files.`,
     pkAutoResubAsk: (lbl: string, sc: number, mx: number) => `⏳ No task was picked. <b>${lbl}</b> is already graded: <b>${sc}/${mx}</b>.
 If this is a new version, tap «🔄 Yes, resubmit» (the old score is reset). If it's a different task, tap «📋 Another task».
 <i>If nothing is picked within 15 minutes, this post won't be attached to any task.</i>`,
@@ -5221,7 +5221,7 @@ async function thmSendChunked(chatId: number, header: string, lines: string[], f
 async function sendSubmissionMedia(
   admin: any, chatId: number, media: any[], legacyFileId?: string | null, legacyKind?: string | null, legacyImagePath?: string | null,
 ): Promise<{ sent: number; attempted: number }> {
-  const items: any[] = Array.isArray(media) ? media.slice(0, 10) : [];
+  const items: any[] = Array.isArray(media) ? media.slice(0, SUBMISSION_MEDIA_CAP) : [];
   // Legacy fallback: an old row with a scalar telegram_file_id but no media[] array yet.
   if (!items.length && legacyFileId) items.push({ kind: legacyKind || "photo", file_id: legacyFileId });
   let sent = 0, attempted = 0;
@@ -5245,11 +5245,18 @@ async function sendSubmissionMedia(
     try {
       const method = kind === "video" ? "sendVideo" : kind === "document" ? "sendDocument" : "sendPhoto";
       const field = kind === "video" ? "video" : kind === "document" ? "document" : "photo";
-      const r = await tgApi(method, { chat_id: chatId, [field]: src });
-      const j: any = await r.json().catch(() => null);
+      let r = await tgApi(method, { chat_id: chatId, [field]: src });
+      let j: any = await r.json().catch(() => null);
+      // Up to 20 files now (2026-12-15): a burst can meet Telegram's per-chat pace. Honor retry_after once (capped).
+      if (!j?.ok && Number(j?.error_code) === 429) {
+        const waitSec = Math.min(Math.max(Number(j?.parameters?.retry_after) || 2, 1), 10);
+        await new Promise((res) => setTimeout(res, waitSec * 1000 + 250));
+        r = await tgApi(method, { chat_id: chatId, [field]: src });
+        j = await r.json().catch(() => null);
+      }
       if (j?.ok) sent++;
     } catch (_e) { /* best-effort per item — a bad file_id/URL must not break grading */ }
-    await new Promise((r) => setTimeout(r, 80)); // light pacing so a 10-item album can't trip Telegram's per-chat rate limit
+    await new Promise((r) => setTimeout(r, 80)); // light pacing between items
   }
   // Very old web-only rows: no media[] and no file_id, just a storage image path.
   if (!sent && !items.length && legacyImagePath) {
@@ -5262,6 +5269,10 @@ async function sendSubmissionMedia(
         if (j?.ok) sent++;
       }
     } catch (_e) { /* ignore */ }
+  }
+  // Graceful is not silent: a teacher who saw only part of the work grades it blind. (sent === 0 is grade_media_unavailable.)
+  if (sent > 0 && sent < attempted) {
+    await logHealth(admin, "grade_media_partial", { chat_id: chatId, sent, attempted }, { source: "telegram-bot-webhook" });
   }
   return { sent, attempted };
 }
@@ -7185,7 +7196,7 @@ async function finalizePendingPost(
       return "appended";
     }
 
-    const media = Array.isArray(pending.media) ? pending.media.slice(0, 10) : [];
+    const media = Array.isArray(pending.media) ? pending.media.slice(0, SUBMISSION_MEDIA_CAP) : [];
     const first = media[0] || {};
     const messageUrl = buildMessageLink(chatId, threadId, firstMsgId);
     const { data: existingSub } = await admin.from("homework_submissions")
@@ -8352,7 +8363,7 @@ async function handleGroupTopicMessage(admin: any, msg: any) {
     const mediaItem = { kind, ...(linkUrl ? { url: linkUrl } : { file_id: fileId }), msg_url: messageUrl, ...(msg.media_group_id ? { mgid: String(msg.media_group_id) } : {}) };
 
     // APPEND MODE: the intent already produced a submission (album photos and
-    // follow-up files arrive as separate messages). Attach to it — up to 10
+    // follow-up files arrive as separate messages). Attach to it — up to SUBMISSION_MEDIA_CAP
     // items — without bumping attempt_number or re-notifying the teacher.
     if (intent.submission_id) {
       const { data: cur } = await admin.from("homework_submissions")
@@ -8490,9 +8501,9 @@ async function handleGroupTopicMessage(admin: any, msg: any) {
         const preview = submittedText
           ? escHtml(submittedText.length > 80 ? submittedText.slice(0, 80) + "…" : submittedText)
           : undefined;
-        const moreHint = { uz: "📎 Yana rasm/video/PDF yoki havola yuborsangiz — shu topshiriqqa qo'shiladi (jami 10 tagacha, 5 daqiqa ichida).",
-          ru: "📎 Ещё фото/видео/PDF или ссылка — добавятся к этой сдаче (до 10, в течение 5 минут).",
-          en: "📎 More photos/videos/PDFs or links will be attached to this submission (up to 10, within 5 minutes)." }[locale];
+        const moreHint = { uz: `📎 Yana rasm/video/PDF yoki havola yuborsangiz — shu topshiriqqa qo'shiladi (jami ${SUBMISSION_MEDIA_CAP} tagacha, 5 daqiqa ichida).`,
+          ru: `📎 Ещё фото/видео/PDF или ссылка — добавятся к этой сдаче (до ${SUBMISSION_MEDIA_CAP}, в течение 5 минут).`,
+          en: `📎 More photos/videos/PDFs or links will be attached to this submission (up to ${SUBMISSION_MEDIA_CAP}, within 5 minutes).` }[locale];
         const resp = await sendMessage(profile.telegram_id, t.hwReceived(mn, tn, preview, expectStr, nextAttempt === 1 ? 15 : undefined) + "\n" + moreHint);
         if (!resp.ok) {
           const errTxt = await resp.text().catch(() => "");

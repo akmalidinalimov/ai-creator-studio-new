@@ -28,7 +28,7 @@ export type CaptureSkipReason =
   | "pending_other_course"       // picker: the held post's task is outside the student's current course (moved meanwhile)
   | "tier_locked"                // module beyond the student's tier
   | "already_graded"             // auto path: the task is graded (✅ + "already scored" DM, post not filed)
-  | "media_cap_reached"          // 11th+ file of one submission/pending post (🙈 reaction); step=finalize_append: the picker's merge
+  | "media_cap_reached"          // 21st+ file of one submission/pending post (cap 20 since 2026-12-15) (🙈 reaction); step=finalize_append: the picker's merge
   | "album_item_after_finalize"  // album tail arrived after its pending post was finalized
   | "guess_already_graded"       // picker ignored; the auto-guess hit a graded task, post consumed unfiled
   | "guess_tier_locked"          // picker ignored; the auto-guess hit a tier-locked module, post expired
@@ -93,9 +93,10 @@ export function pendingAppendDrop(n: unknown):
   return { kind: "failed", reason: "pending_append_failed" };
 }
 
-// One submission holds at most 10 media items: the same cap as append_pending_media and
-// append_submission_media (both refuse at jsonb_array_length(media) >= 10, live bodies verified 2026-09-29).
-export const SUBMISSION_MEDIA_CAP = 10;
+// One submission holds at most 20 media items (owner 2026-12-15; was 10): the same cap as append_pending_media,
+// append_submission_media and admin_retag_submission (migration 20261215072400_homework_media_cap_20), submit-homework's
+// MAX_ITEMS and the Mini App picker (src/lib/homeworkFiles.ts HW_MAX_ITEMS).
+export const SUBMISSION_MEDIA_CAP = 20;
 
 // The picker's APPEND finalize (➕ add files, the sweep's guess onto an ungraded submission, an unscreened
 // fresh pick) merges a pending post's files into the existing submission. Prior files are kept first, so

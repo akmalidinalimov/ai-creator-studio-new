@@ -30,7 +30,7 @@
 // the outer try/catch turns it into a `notify_enqueue_failed` DB-visible health signal instead of
 // a silently-successful 200 with no teacher ever notified.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
-import { sendTelegram, sendTelegramMultipart } from "../_shared/telegram-send.ts";
+import { sendTelegram, sendTelegramMultipartWithResult } from "../_shared/telegram-send.ts";
 import { clip } from "../_shared/text-safe.ts";
 
 import {
@@ -482,21 +482,33 @@ async function postHomeworkToTopic(
     if (!captionUsed) fields.caption = caption;
     if (kind === "video") fields.supports_streaming = "true";
     const spec = sendSpec(kind);
-    return sendTelegramMultipart(
+    return sendTelegramMultipartWithResult(
       botToken, spec.method, fields,
-      { field: spec.field, blob: f, filename: f.name || defaultFilename(kind) },
+      [{ field: spec.field, blob: f, filename: f.name || defaultFilename(kind) }],
       { admin, purpose: "homework_topic_post", recipientId: chatId },
     );
+  };
+  // Up to 20 files go into one group topic in a row (cap raised 2026-12-15), past Telegram's per-group pace: a 429 is flow
+  // control, not a failure. Wait what Telegram asks (capped) and send THAT file again, at most 3 times — it used to
+  // count as failed and post the homework partially. (Background work: the student's request is already answered.)
+  const sendPaced = async (kind: HomeworkFileKind, f: File) => {
+    let r = await send(kind, f);
+    for (let tries = 0; tries < 3 && r.outcome.klass === "rate_limited"; tries++) {
+      const waitSec = Math.min(Math.max(r.outcome.retryAfterSec ?? 3, 1), 30);
+      await new Promise((res) => setTimeout(res, waitSec * 1000 + 250));
+      r = await send(kind, f);
+    }
+    return r;
   };
 
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     let kind = homeworkFileKind(f.type, f.size);
-    let { outcome, result } = await send(kind, f);
+    let { outcome, result } = await sendPaced(kind, f);
     // A photo / video Telegram refuses to render (odd dimensions, codec) still carries the work: send it as a file.
     if ((!outcome.ok || !result) && kind !== "document" && outcome.content) {
       kind = "document";
-      ({ outcome, result } = await send(kind, f));
+      ({ outcome, result } = await sendPaced(kind, f));
     }
     if (!outcome.ok || !result) { failed++; continue; }
 

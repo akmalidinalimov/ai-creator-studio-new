@@ -4,7 +4,8 @@
 
 export type HomeworkFileKind = "photo" | "video" | "document";
 
-export const HW_MAX_ITEMS = 10;
+export const HW_MAX_ITEMS = 20; // owner 2026-12-15 (was 10); submit-homework/media.ts MAX_ITEMS mirrors it
+export const HW_MAX_TOTAL_BYTES = 150 * 1024 * 1024; // submit-homework MAX_TOTAL_BYTES: what one request may carry
 export const HW_MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 export const HW_MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 export const HW_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
@@ -29,6 +30,38 @@ export function pickedKind(mime: string): HomeworkFileKind {
 
 export function homeworkMaxBytes(kind: HomeworkFileKind): number {
   return kind === "photo" ? HW_MAX_PHOTO_BYTES : kind === "video" ? HW_MAX_VIDEO_BYTES : HW_MAX_DOCUMENT_BYTES;
+}
+
+/**
+ * Copy a picked file into memory NOW, while the phone still serves it. 2026-12-15 incident: 45 uploads by 18 students
+ * failed 1–4 s after "Yuborish" with "Failed to fetch" and never reached the server — a File is only a pointer to the
+ * phone's file, and when Android stops serving it (the content grant is gone, the gallery changed it) the WHOLE
+ * multipart request fails at once. Reproduced in Chromium: a changed or deleted picked file fails in 3–5 ms; the same
+ * bytes read earlier upload fine. Throws when the file cannot be read, so the student is told at pick time, by name.
+ */
+export async function readBytes(src: Blob): Promise<ArrayBuffer> {
+  if (typeof src.arrayBuffer === "function") return src.arrayBuffer();
+  // older webviews (and jsdom) have no Blob.arrayBuffer()
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result as ArrayBuffer);
+    r.onerror = () => reject(r.error ?? new Error("read failed"));
+    r.readAsArrayBuffer(src);
+  });
+}
+
+export async function snapshotFile(src: Blob, name: string, type: string): Promise<File> {
+  const bytes = await readBytes(src);
+  return new File([bytes], name, { type: type || src.type || "application/octet-stream" });
+}
+
+/**
+ * After a dropped upload (no HTTP answer) and no row yet: resend once only when the drop came fast — before a body of
+ * that size could have finished arriving. A long drop may well have reached the server (it answers 202 and posts in the
+ * background), so that one is only checked, never resent: a resend would post the work twice.
+ */
+export function shouldRetryAfterDrop(sendMs: number): boolean {
+  return sendMs < 20_000;
 }
 
 export function formatFileSize(bytes: number): string {

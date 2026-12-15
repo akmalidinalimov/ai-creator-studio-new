@@ -158,7 +158,7 @@ Deno.test("recordPendingAppendDrop: a successful append writes nothing; each dro
 });
 
 // mergeCappedMedia: the picker's append finalize. Shapes are the three July posts whose tails vanished
-// (prior 8 + 5, prior 8 + 9, prior 9 + 10), plus the edges.
+// (prior 8 + 5, prior 8 + 9, prior 9 + 10 under the old cap of 10), shifted to the cap of 20 (owner 2026-12-15).
 const items = (tag: string, n: number) => Array.from({ length: n }, (_, i) => ({ msg_url: `${tag}/${i + 1}` }));
 
 Deno.test("mergeCappedMedia: under the cap nothing is dropped", () => {
@@ -166,23 +166,25 @@ Deno.test("mergeCappedMedia: under the cap nothing is dropped", () => {
   assertEquals(r.merged.length, 7);
   assertEquals(r.added, 4);
   assertEquals(r.dropped, []);
-  assertEquals(mergeCappedMedia([], items("a", 10)).dropped, []);
+  assertEquals(SUBMISSION_MEDIA_CAP, 20);
+  assertEquals(mergeCappedMedia([], items("a", 20)).dropped, []);
+  assertEquals(mergeCappedMedia(items("p", 8), items("a", 9)).dropped, []); // 7b912d5f lost 7 under the old cap
 });
 
 Deno.test("mergeCappedMedia: prior files are kept first; the tail of the NEW files is what drops", () => {
   const a = items("a", 5);
-  const r = mergeCappedMedia(items("p", 8), a); // pending 75474039: 2 kept, 3 lost
+  const r = mergeCappedMedia(items("p", 18), a);
   assertEquals(r.merged.length, SUBMISSION_MEDIA_CAP);
-  assertEquals(r.merged.slice(8), a.slice(0, 2));
+  assertEquals(r.merged.slice(18), a.slice(0, 2));
   assertEquals(r.added, 2);
   assertEquals(r.dropped, a.slice(2));
-  assertEquals(mergeCappedMedia(items("p", 8), items("a", 9)).dropped.length, 7); // 7b912d5f
-  const r3 = mergeCappedMedia(items("p", 9), items("a", 10)); // 304bec62
+  assertEquals(mergeCappedMedia(items("p", 18), items("a", 9)).dropped.length, 7);
+  const r3 = mergeCappedMedia(items("p", 19), items("a", 10));
   assertEquals([r3.added, r3.dropped.length], [1, 9]);
 });
 
 Deno.test("mergeCappedMedia: a full submission takes none of the new files (added 0 → 🙈, not ✅)", () => {
-  const r = mergeCappedMedia(items("p", 10), items("a", 3));
+  const r = mergeCappedMedia(items("p", 20), items("a", 3));
   assertEquals(r.added, 0);
   assertEquals(r.dropped.map((x) => x.msg_url), ["a/1", "a/2", "a/3"]);
 });
