@@ -1,7 +1,7 @@
 // Telegram bot webhook. Receives Updates from api.telegram.org via setWebhook.
 // Verifies X-Telegram-Bot-Api-Secret-Token, then dispatches commands.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
-import { chooseGuessLeaf, computeLeaves, displayStepNumber, pickNextLeaf } from "./homework-routing.ts";
+import { chooseGuessLeaf, computeLeaves, displayStepNumber, pickIsHonorable, pickNextLeaf } from "./homework-routing.ts";
 import { effectiveLeafGrades, summarizeHomework } from "./homework-stats.ts";
 import { fanOutBroadcast } from "./broadcast-fanout.ts";
 import { isContentError, isRecipientError, isTerminal, tgResult } from "../_shared/telegram-classify.ts";
@@ -6832,7 +6832,8 @@ async function resolveAssignmentForTopic(
   threadId: number,
   profileId: string,
   own?: OwnHomeworkTopic | null,
-): Promise<{ moduleId: string; assignment: any; resolvedVia: "shared_topic" | "group_module_topic" } | null> {
+  pickedModuleId?: string | null, // the module the student tapped in the picker (the sweep passes it)
+): Promise<{ moduleId: string; assignment: any; resolvedVia: "shared_topic" | "group_module_topic"; pickHonorable?: boolean } | null> {
   const topic = own ?? await findOwnHomeworkTopic(admin, group, chatId, threadId);
   if (!topic) return null;
   // Path A: shared-topic mode (groups.homework_topic_id matches the thread, in the group's chat).
@@ -6888,11 +6889,11 @@ async function resolveAssignmentForTopic(
       console.error("hw:group:smart-tag-err", String(e)); // heuristic is best-effort — never block capture
     }
     const asg: any = chooseGuessLeaf({
-      leaves: leaves as any, moduleOrder: modIds, blocked, subs: (existingSubs || []) as any, currentModuleId,
+      leaves: leaves as any, moduleOrder: modIds, blocked, subs: (existingSubs || []) as any, currentModuleId, pickedModuleId,
     });
     if (!asg) return null;
     console.log("hw:group:smart-tag", JSON.stringify({ profile_id: profileId, module_id: asg.module_id, assignment_id: asg.id, current: currentModuleId, blocked: blocked.size }));
-    return { moduleId: asg.module_id, assignment: asg, resolvedVia: "shared_topic" };
+    return { moduleId: asg.module_id, assignment: asg, resolvedVia: "shared_topic", pickHonorable: pickIsHonorable(leaves as any, blocked, pickedModuleId, (existingSubs || []) as any) };
   }
   // Path B: legacy per-module topic mapping (matched in the topic's own chat by findOwnHomeworkTopic).
   const moduleId = topic.moduleId;
@@ -7347,11 +7348,24 @@ async function sweepExpiredPendingPosts(admin: any) {
       .limit(5);
     for (const p of (rows || []) as any[]) {
       try {
+        // Re-read right before guessing (review 2026-12-15): a picker tap since the batch read stores picked_module_id
+        // and pushes expires_at out — an active student is never swept from under their tap, and the latest tap counts.
+        const { data: fresh } = await admin.from("hw_pending_posts")
+          .select("state, expires_at, picked_module_id").eq("id", p.id).maybeSingle();
+        if (!fresh || fresh.state !== "pending" || Date.parse(fresh.expires_at) > Date.now()) continue;
+        p.picked_module_id = fresh.picked_module_id ?? null;
         const { data: grp } = await admin.from("groups")
           .select("id, course_id, homework_topic_id, homework_topic_url, telegram_group_url").eq("id", p.group_id).maybeSingle();
         const resolved = grp
-          ? await resolveAssignmentForTopic(admin, grp, Number(p.telegram_chat_id), Number(p.telegram_thread_id), p.user_id)
+          ? await resolveAssignmentForTopic(admin, grp, Number(p.telegram_chat_id), Number(p.telegram_thread_id), p.user_id, undefined, p.picked_module_id ?? null)
           : null;
+        // Never-fires detector (2026-12-15): the student tapped an open module that has a task, yet the guess left it.
+        // chooseGuessLeaf honors such a tap by construction — this only fires if that ever regresses.
+        if (resolved && p.picked_module_id && resolved.pickHonorable && resolved.moduleId !== p.picked_module_id) {
+          await logHealth(admin, "hw_sweep_pick_lost", {
+            pending_id: p.id, user_id: p.user_id ?? null, picked_module_id: p.picked_module_id, filed_module_id: resolved.moduleId,
+          }, { source: "telegram-bot-webhook" });
+        }
         if (!resolved) {
           await admin.from("hw_pending_posts").update({ state: "expired" }).eq("id", p.id);
           if (p.picker_message_id) { try { await tgApi("deleteMessage", { chat_id: Number(p.telegram_chat_id), message_id: Number(p.picker_message_id) }); } catch (_e) { /* ignore */ } }
@@ -9497,22 +9511,32 @@ async function handleCallback(admin: any, cq: any) {
     if (parts[2] === "m") {
       const mod = ordered[Number(parts[3])];
       if (!mod) { await answerCallback(cq.id); return; }
+      // Remember the student's module choice: if the picker expires before a task is tapped, the sweep files the post
+      // INSIDE this module (chooseGuessLeaf). 2026-12-15: a tapped module 3 was ignored and the work filed under module 4.
+      await admin.from("hw_pending_posts").update({ picked_module_id: mod.id }).eq("id", pid).eq("state", "pending");
       const { data: asgs } = await admin.from("homework_assignments")
         .select("id, title, task_number, sap_number, parent_id, is_active, created_at")
         .eq("module_id", mod.id).eq("is_active", true);
       const allRows = (asgs || []) as any[];
       const leaves = computeLeaves(allRows as any) as any[];
-      await answerCallback(cq.id);
-      if (!leaves.length) { await editPicker(`${t.pkAsk}\n\n${t.retagNoTasks}`, [[{ text: t.pkBack, callback_data: `hwpk:${pid}:back` }]]); return; }
-      const rows = leaves.map((l: any, i: number) => [{
-        // Step number = sap_number for SAP sub-steps ("V1/V2/V3" within the module), task_number
-        // otherwise. Module context is already in the header (pkAskTask), so "V1" is unambiguous.
-        text: `V${displayStepNumber(l)} · ${String(l.title || "").slice(0, l.parent_id ? 20 : 24)}`,
-        callback_data: `hwpk:${pid}:t:${parts[3]}:${i}`,
-      }]);
-      rows.push([{ text: t.pkBack, callback_data: `hwpk:${pid}:back` }]);
-      await editPicker(t.pkAskTask(`M${(mod.position ?? 0) + 1}`), rows);
-      return;
+      // One task in the module: the module tap IS the choice (owner 2026-12-15) — continue as a tap on that task below,
+      // so the already-graded / ungraded-prior screens still run. (That is where the student stopped: one more tap.)
+      if (leaves.length === 1) {
+        parts[2] = "t";
+        parts[4] = "0";
+      } else {
+        await answerCallback(cq.id);
+        if (!leaves.length) { await editPicker(`${t.pkAsk}\n\n${t.retagNoTasks}`, [[{ text: t.pkBack, callback_data: `hwpk:${pid}:back` }]]); return; }
+        const rows = leaves.map((l: any, i: number) => [{
+          // Step number = sap_number for SAP sub-steps ("V1/V2/V3" within the module), task_number
+          // otherwise. Module context is already in the header (pkAskTask), so "V1" is unambiguous.
+          text: `V${displayStepNumber(l)} · ${String(l.title || "").slice(0, l.parent_id ? 20 : 24)}`,
+          callback_data: `hwpk:${pid}:t:${parts[3]}:${i}`,
+        }]);
+        rows.push([{ text: t.pkBack, callback_data: `hwpk:${pid}:back` }]);
+        await editPicker(t.pkAskTask(`M${(mod.position ?? 0) + 1}`), rows);
+        return;
+      }
     }
 
     if (parts[2] === "t" || parts[2] === "r" || parts[2] === "a") {
@@ -9528,6 +9552,9 @@ async function handleCallback(admin: any, cq: any) {
       const leaf = leaves[Number(parts[4])];
       if (!leaf) { await answerCallback(cq.id); return; }
       const lbl = `M${(mod.position ?? 0) + 1} · V${displayStepNumber(leaf)}`;
+      // "Back" from the screens below goes to the task list — or, for a one-task module (where the module tap jumps
+      // straight here), to the module list, so it can never loop back onto the same screen.
+      const backCb = leaves.length > 1 ? `hwpk:${pid}:m:${parts[3]}` : `hwpk:${pid}:back`;
       // Refresh the pending row (media may have grown since the callback row was loaded).
       const { data: freshPending } = await admin.from("hw_pending_posts").select("*").eq("id", pid).maybeSingle();
       if (!freshPending || freshPending.state !== "pending") { await answerCallback(cq.id, t.pkExpired); return; }
@@ -9542,7 +9569,7 @@ async function handleCallback(admin: any, cq: any) {
           await answerCallback(cq.id);
           await editPicker(t.pkResubAsk(lbl, (prior.score ?? 0) as number, (leaf.max_score ?? 10) as number), [
             [{ text: t.pkResubYes, callback_data: `hwpk:${pid}:r:${parts[3]}:${parts[4]}` }],
-            [{ text: t.pkBack, callback_data: `hwpk:${pid}:m:${parts[3]}` }],
+            [{ text: t.pkBack, callback_data: backCb }],
           ]);
           return;
         }
@@ -9556,7 +9583,7 @@ async function handleCallback(admin: any, cq: any) {
           await editPicker(t.pkExistingAsk(lbl, n, gradeLine), [
             [{ text: t.pkAddFiles, callback_data: `hwpk:${pid}:a:${parts[3]}:${parts[4]}` }],
             [{ text: t.pkResubYes, callback_data: `hwpk:${pid}:r:${parts[3]}:${parts[4]}` }],
-            [{ text: t.pkBack, callback_data: `hwpk:${pid}:m:${parts[3]}` }],
+            [{ text: t.pkBack, callback_data: backCb }],
           ]);
           return;
         }
