@@ -7348,6 +7348,12 @@ async function sweepExpiredPendingPosts(admin: any) {
       .limit(5);
     for (const p of (rows || []) as any[]) {
       try {
+        // Re-read right before guessing (review 2026-12-15): a picker tap since the batch read stores picked_module_id
+        // and pushes expires_at out — an active student is never swept from under their tap, and the latest tap counts.
+        const { data: fresh } = await admin.from("hw_pending_posts")
+          .select("state, expires_at, picked_module_id").eq("id", p.id).maybeSingle();
+        if (!fresh || fresh.state !== "pending" || Date.parse(fresh.expires_at) > Date.now()) continue;
+        p.picked_module_id = fresh.picked_module_id ?? null;
         const { data: grp } = await admin.from("groups")
           .select("id, course_id, homework_topic_id, homework_topic_url, telegram_group_url").eq("id", p.group_id).maybeSingle();
         const resolved = grp
