@@ -93,15 +93,20 @@ export function pickNextLeaf(
  * (the old behaviour), so the caller's tier gate still decides and says so.
  *
  * 0. FIRST (2026-12-15): the module the student TAPPED in the picker (hw_pending_posts.picked_module_id), when it is
- *    open and has a task: its first ungraded task, else its last one (the caller then asks about a resubmission).
+ *    open and still has OPEN work (a task not submitted yet, or submitted and ungraded): that task. A tapped module
+ *    whose tasks are all graded is not honored — 5 of the 6 ungraded misfiles had exactly that (an old, graded
+ *    module tapped, the new work then filed to the current module), and forcing the graded task would send the post
+ *    to the resubmit ask, which drops it unfiled when nobody answers.
  *    A tapped module is the student's own answer; no heuristic may override it. Incident: module 3 tapped three times,
  *    the task never tapped, the sweep filed homework 3 under module 4 (her last-watched lesson) — 23 posts / 19
  *    students in 60 days.
  */
 export function pickIsHonorable<L extends AssignmentRow & { module_id: string }>(
-  leaves: L[], blocked: Set<string>, pickedModuleId: string | null | undefined,
+  leaves: L[], blocked: Set<string>, pickedModuleId: string | null | undefined, subs: SubmissionRow[],
 ): boolean {
-  return !!pickedModuleId && !blocked.has(pickedModuleId) && leaves.some((l) => l.module_id === pickedModuleId);
+  if (!pickedModuleId || blocked.has(pickedModuleId)) return false;
+  const scored = new Map(subs.map((s) => [s.assignment_id, s.score]));
+  return leaves.some((l) => l.module_id === pickedModuleId && (scored.get(l.id) ?? null) == null);
 }
 
 export function chooseGuessLeaf<L extends AssignmentRow & { module_id: string }>(o: {
@@ -112,7 +117,7 @@ export function chooseGuessLeaf<L extends AssignmentRow & { module_id: string }>
   currentModuleId: string | null;
   pickedModuleId?: string | null; // the module tapped in the picker, if any
 }): L | null {
-  if (pickIsHonorable(o.leaves, o.blocked, o.pickedModuleId)) {
+  if (pickIsHonorable(o.leaves, o.blocked, o.pickedModuleId, o.subs)) {
     return pickNextLeaf(o.leaves.filter((l) => l.module_id === o.pickedModuleId), o.subs) as L | null;
   }
   const open = o.leaves.filter((l) => !o.blocked.has(l.module_id));

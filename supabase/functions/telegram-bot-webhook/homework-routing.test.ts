@@ -243,9 +243,15 @@ Deno.test("chooseGuessLeaf: inside the tapped module, the first ungraded task", 
   assertEquals(g?.id, "m2t2");
 });
 
-Deno.test("chooseGuessLeaf: tapped module all graded → its last task (the caller asks about a resubmission), never another module", () => {
+Deno.test("chooseGuessLeaf: tapped module all graded → the usual guess (5 of 6 heal cases: an old graded module tapped by mistake)", () => {
   const g = chooseGuessLeaf({ leaves: course, moduleOrder: order, blocked: new Set(),
     subs: [{ assignment_id: "m2t1", score: 9 }, { assignment_id: "m2t2", score: 8 }], currentModuleId: M3, pickedModuleId: M2 });
+  assertEquals(g?.id, "m3t1");
+});
+
+Deno.test("chooseGuessLeaf: tapped module with an ungraded submission → that task (it is added to, never dropped)", () => {
+  const g = chooseGuessLeaf({ leaves: course, moduleOrder: order, blocked: new Set(),
+    subs: [{ assignment_id: "m2t1", score: 9 }, { assignment_id: "m2t2", score: null }], currentModuleId: M3, pickedModuleId: M2 });
   assertEquals(g?.id, "m2t2");
 });
 
@@ -258,9 +264,10 @@ Deno.test("chooseGuessLeaf: a tapped module that is locked or has no task falls 
   assertEquals(empty?.id, "m3t1");
 });
 
-Deno.test("pickIsHonorable: only an open module with a task counts (the never-fires detector keys on it)", () => {
-  assertEquals(pickIsHonorable(course, new Set(), M2), true);
-  assertEquals(pickIsHonorable(course, new Set([M2]), M2), false);
-  assertEquals(pickIsHonorable(course, new Set(), "mod-with-no-task"), false);
-  assertEquals(pickIsHonorable(course, new Set(), null), false);
+Deno.test("pickIsHonorable: only an open module with open work counts (the never-fires detector keys on it)", () => {
+  assertEquals(pickIsHonorable(course, new Set(), M2, []), true);
+  assertEquals(pickIsHonorable(course, new Set([M2]), M2, []), false);
+  assertEquals(pickIsHonorable(course, new Set(), "mod-with-no-task", []), false);
+  assertEquals(pickIsHonorable(course, new Set(), null, []), false);
+  assertEquals(pickIsHonorable(course, new Set(), M2, [{ assignment_id: "m2t1", score: 9 }, { assignment_id: "m2t2", score: 8 }]), false);
 });

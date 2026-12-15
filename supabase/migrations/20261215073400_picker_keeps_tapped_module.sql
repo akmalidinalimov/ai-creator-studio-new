@@ -7,7 +7,8 @@
 -- (healed separately).
 --
 -- picked_module_id: set by telegram-bot-webhook on every module tap (hwpk:<id>:m:<i>); the sweep's guess
--- (chooseGuessLeaf) files the post INSIDE that module when it is open and has a task. A module that is deleted
+-- (chooseGuessLeaf) files the post INSIDE that module when it is open and still has open work (a task not submitted or
+-- not graded yet); a tapped module whose tasks are all graded keeps the old guess. A module that is deleted
 -- later just clears it (the sweep then guesses as before).
 -- hw_pending_posts is written by every topic post: never queue the bot behind this ALTER (nullable, no default →
 -- no rewrite; a brief ACCESS EXCLUSIVE). If the lock is not free in 5 s the apply fails unledgered and is retried.
@@ -19,7 +20,7 @@ alter table public.hw_pending_posts
 comment on column public.hw_pending_posts.picked_module_id is
   'Module the student tapped in the in-group picker; the expiry sweep files the post inside it (2026-12-15).';
 
--- Never-fires detector: the sweep left an open, tapped module that has a task (chooseGuessLeaf honors such a tap by
+-- Never-fires detector: the sweep left an open, tapped module that still has open work (chooseGuessLeaf honors such a tap by
 -- construction). Any occurrence is a regression, so the unwatched-signal watchdog (:35) alerts above 0 a day.
 insert into public.ops_signal_registry (action, verdict, watched_by, ceiling_24h, note, updated_at)
 values ('hw_sweep_pick_lost', 'alert', null, 0,

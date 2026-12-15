@@ -6893,7 +6893,7 @@ async function resolveAssignmentForTopic(
     });
     if (!asg) return null;
     console.log("hw:group:smart-tag", JSON.stringify({ profile_id: profileId, module_id: asg.module_id, assignment_id: asg.id, current: currentModuleId, blocked: blocked.size }));
-    return { moduleId: asg.module_id, assignment: asg, resolvedVia: "shared_topic", pickHonorable: pickIsHonorable(leaves as any, blocked, pickedModuleId) };
+    return { moduleId: asg.module_id, assignment: asg, resolvedVia: "shared_topic", pickHonorable: pickIsHonorable(leaves as any, blocked, pickedModuleId, (existingSubs || []) as any) };
   }
   // Path B: legacy per-module topic mapping (matched in the topic's own chat by findOwnHomeworkTopic).
   const moduleId = topic.moduleId;
