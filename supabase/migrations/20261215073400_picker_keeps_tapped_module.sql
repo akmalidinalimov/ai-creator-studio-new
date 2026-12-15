@@ -9,6 +9,10 @@
 -- picked_module_id: set by telegram-bot-webhook on every module tap (hwpk:<id>:m:<i>); the sweep's guess
 -- (chooseGuessLeaf) files the post INSIDE that module when it is open and has a task. A module that is deleted
 -- later just clears it (the sweep then guesses as before).
+-- hw_pending_posts is written by every topic post: never queue the bot behind this ALTER (nullable, no default →
+-- no rewrite; a brief ACCESS EXCLUSIVE). If the lock is not free in 5 s the apply fails unledgered and is retried.
+set lock_timeout = '5s';
+
 alter table public.hw_pending_posts
   add column if not exists picked_module_id uuid references public.modules(id) on delete set null;
 
