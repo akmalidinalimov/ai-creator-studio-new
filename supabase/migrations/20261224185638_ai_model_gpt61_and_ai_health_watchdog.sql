@@ -81,11 +81,13 @@ begin
   exception when others then _err := concat_ws('; ', _err, 'question_assistant: ' || left(sqlerrm, 120)); end;
 
   begin
-    select coalesce(sum(greatest(coalesce((details->>'processed')::int, 0), 0)), 0),
-           coalesce(sum(greatest(coalesce((details->>'processed')::int, 0) - coalesce((details->>'ai_failed')::int, 0), 0)), 0)
+    -- Guarded casts: a malformed counter in one row must not blind this block (or fail the deploy self-test).
+    select coalesce(sum(t.processed), 0), coalesce(sum(greatest(t.processed - t.ai_failed, 0)), 0)
       into _a, _ok
-      from public.admin_actions
-     where action = 'question_triage_run' and created_at > _since and created_at <= p_at;
+      from (select case when details->>'processed' ~ '^[0-9]{1,9}$' then (details->>'processed')::int else 0 end as processed,
+                   case when details->>'ai_failed' ~ '^[0-9]{1,9}$' then (details->>'ai_failed')::int else 0 end as ai_failed
+              from public.admin_actions
+             where action = 'question_triage_run' and created_at > _since and created_at <= p_at) t;
     _features := _features || jsonb_build_object('feature', 'question_triage', 'attempts', _a, 'ok', _ok);
   exception when others then _err := concat_ws('; ', _err, 'question_triage: ' || left(sqlerrm, 120)); end;
 
