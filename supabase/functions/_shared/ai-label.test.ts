@@ -2,7 +2,7 @@
 // No network: the Anthropic client, fetch and the clock are fakes.
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import {
-  anthropicContent, type AnthropicErrorClasses, type AnthropicLike, BREAKER_THRESHOLD, clip, costUsd, DEFAULT_AI_CONFIG,
+  anthropicContent, type AnthropicErrorClasses, type AnthropicLike, BREAKER_THRESHOLD, clip, costUsd, DEFAULT_AI_CONFIG, OPENAI_DEFAULT_MODEL, openaiModelGone,
   type LabelDeps, type LabelRequest, labelWithFallback, mapAnthropicError, newBreaker, OPENAI_URL, openaiContent,
   sanitizeAiConfig,
 } from "./ai-label.ts";
@@ -71,7 +71,7 @@ function fakeFetch(steps: FStep[]) {
 }
 const oOk = (v: unknown = { reason: "fine", ok: true }) => ({
   status: 200,
-  body: { model: "gpt-5-mini-2025-08-07", choices: [{ finish_reason: "stop", message: { content: JSON.stringify(v) } }],
+  body: { model: "gpt-6.1-terra", choices: [{ finish_reason: "stop", message: { content: JSON.stringify(v) } }],
     usage: { prompt_tokens: 2000, completion_tokens: 300 } },
 });
 
@@ -132,7 +132,7 @@ Deno.test("Anthropic answers: strict json_schema output, temperature 0, one cost
   assertEquals(p.system, "label it");
 });
 
-Deno.test("Anthropic 529 -> OpenAI fallback (strict json_schema, reasoning_effort minimal); both calls costed", async () => {
+Deno.test("Anthropic 529 -> OpenAI fallback (strict json_schema, reasoning_effort low, default gpt-6.1-terra); both calls costed", async () => {
   const { client } = fakeAnthropic([{ throw: new APIError(529, "overloaded") }]);
   const f = fakeFetch([oOk()]);
   const out = await labelWithFallback(REQ, CFG, deps(client, f.fn), newBreaker(), 60_000);
@@ -143,8 +143,9 @@ Deno.test("Anthropic 529 -> OpenAI fallback (strict json_schema, reasoning_effor
   const b = f.bodies[0] as Record<string, unknown>;
   assertEquals((b.response_format as Record<string, unknown>).type, "json_schema");
   assertEquals(((b.response_format as Record<string, unknown>).json_schema as Record<string, unknown>).strict, true);
-  assertEquals(b.reasoning_effort, "minimal");
-  assertEquals(out.calls[1].cost_usd, 0.0011); // 2000 x $0.25 + 300 x $2 per MTok
+  assertEquals(b.reasoning_effort, "low");
+  assertEquals(b.model, "gpt-6.1-terra");
+  assertEquals(out.calls[1].cost_usd, 0.0035); // 2000 x $1 + 300 x $5 per MTok
 });
 
 Deno.test("every provider down (5xx / network / timeout): SYSTEMIC — the caller retries without charging the row", async () => {
@@ -192,16 +193,51 @@ Deno.test("no provider available / out of time: systemic, nothing called", async
   assert(!late.ok && late.systemic && late.error === "out_of_time" && late.calls.length === 0);
 });
 
-Deno.test("OpenAI rejects reasoning_effort=minimal once -> retried at low and kept for the run", async () => {
+Deno.test("OpenAI rejects reasoning_effort -> one step down (minimal -> low -> omitted), kept for the run", async () => {
   const f = fakeFetch([
     { status: 400, body: { error: { message: "Unsupported value: 'minimal' for reasoning_effort" } } },
+    { status: 400, body: { error: { message: "Unsupported parameter: 'reasoning_effort'" } } },
     oOk(),
   ]);
   const b = newBreaker();
+  b.openaiEffort = "minimal";
   const out = await labelWithFallback(REQ, { ...CFG, providers: ["openai"] }, deps(undefined, f.fn), b, 60_000);
   assert(out.ok);
-  assertEquals(b.openaiEffort, "low");
-  assertEquals((f.bodies[1] as Record<string, unknown>).reasoning_effort, "low");
+  assertEquals(b.openaiEffort, "omit");
+  assertEquals(f.bodies.map((x) => (x as Record<string, unknown>).reasoning_effort), ["minimal", "low", undefined]);
+  assert(!("reasoning_effort" in (f.bodies[2] as Record<string, unknown>)));
+});
+
+Deno.test("a settings pin to a model OpenAI removed (404) falls back to OPENAI_DEFAULT_MODEL for the rest of the run", async () => {
+  const f = fakeFetch([
+    { status: 404, body: { error: { message: "The model `gpt-5-mini` has been deprecated, learn more here: https://platform.openai.com/docs/deprecations" } } },
+    oOk(),
+  ]);
+  const b = newBreaker();
+  const cfg = sanitizeAiConfig({ ai_provider_order: ["openai"], ai_models: { openai: "gpt-5-mini" } }, ["openai"]);
+  const one = await labelWithFallback(REQ, cfg, deps(undefined, f.fn), b, 60_000);
+  assert(one.ok);
+  assertEquals(f.bodies.map((x) => (x as Record<string, unknown>).model), ["gpt-5-mini", OPENAI_DEFAULT_MODEL]);
+  assertEquals(b.openaiModel, OPENAI_DEFAULT_MODEL);
+  assertEquals(one.calls.map((c) => [c.model, c.ok]), [["gpt-5-mini", false], ["gpt-6.1-terra", true]]);
+  const two = await labelWithFallback(REQ, cfg, deps(undefined, f.fn), b, 60_000);
+  assert(two.ok);
+  assertEquals((f.bodies[2] as Record<string, unknown>).model, OPENAI_DEFAULT_MODEL, "the gone model is not tried again");
+});
+
+Deno.test("the DEFAULT model itself gone: no loop, a plain 'other' failure the watchdog sees", async () => {
+  const f = fakeFetch([{ status: 404, body: { error: { message: "The model `gpt-6.1-terra` does not exist" } } }]);
+  const out = await labelWithFallback(REQ, { ...CFG, providers: ["openai"] }, deps(undefined, f.fn), newBreaker(), 60_000);
+  assert(!out.ok);
+  assertEquals(f.bodies.length, 1);
+  assertEquals(out.calls[0].error_kind, "other");
+});
+
+Deno.test("openaiModelGone: 404 and model-naming 400s only", () => {
+  assert(openaiModelGone(404, "anything"));
+  assert(openaiModelGone(400, "The model 'x' does not exist"));
+  assert(!openaiModelGone(400, "Unsupported value: 'minimal' for reasoning_effort"));
+  assert(!openaiModelGone(429, "model overloaded"));
 });
 
 Deno.test("an OpenAI error body never leaks a key into the call record", async () => {

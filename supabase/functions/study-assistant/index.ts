@@ -1,20 +1,12 @@
 // Streams an AI tutor response with retry, model fallback, error logging, multilingual + admin-trainable prompts.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
+import { buildModelChain, type ModelEntry } from "./models.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
     "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
-
-// Primary: OpenAI GPT-5 mini via direct OpenAI API (uses OpenAI_AIStudentSupport secret).
-// Fallbacks: Lovable AI gateway models (use LOVABLE_API_KEY) if OpenAI fails.
-type ModelEntry = { provider: "openai" | "lovable"; model: string };
-const MODEL_CHAIN: ModelEntry[] = [
-  { provider: "openai", model: "gpt-5-mini" },
-  { provider: "lovable", model: "google/gemini-3-flash-preview" },
-  { provider: "lovable", model: "google/gemini-2.5-flash" },
-];
 
 const LANG_NAMES: Record<string, string> = {
   en: "English", ru: "Russian", uz: "Uzbek", es: "Spanish", pt: "Portuguese",
@@ -147,6 +139,7 @@ Deno.serve(async (req) => {
     // Effective prompt: course override > platform default > built-in
     let effectivePrompt = DEFAULT_PROMPT;
     const { data: ps } = await admin.from("platform_settings").select("value").eq("key", "ai_assistant").maybeSingle();
+    const MODEL_CHAIN = buildModelChain((ps?.value as any)?.openai_model);
     if (ps?.value) {
       const v = ps.value as any;
       if (typeof v.system_prompt === "string" && v.system_prompt.trim()) effectivePrompt = v.system_prompt;

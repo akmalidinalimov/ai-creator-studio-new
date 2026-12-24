@@ -57,11 +57,29 @@ export interface AiConfig {
   prices: Record<Provider, [number, number]>;
 }
 
+/**
+ * OpenAI's own replacement for gpt-5-mini, which OpenAI shut down in its API on 2026-12-11 (developers.openai.com
+ * /api/docs/deprecations). Every AI feature here failed for 13 days because the model name was hardcoded with no
+ * working fallback. A settings value naming a model OpenAI has removed now falls back to this one at run time
+ * (see labelWithFallback); change the default only to a model OpenAI lists as current.
+ */
+export const OPENAI_DEFAULT_MODEL = "gpt-6.1-terra";
+
 export const DEFAULT_AI_CONFIG: AiConfig = {
   providers: ["anthropic", "openai"],
-  models: { anthropic: "claude-haiku-4-5", openai: "gpt-5-mini" },
-  prices: { anthropic: [1, 5], openai: [0.25, 2] },
+  models: { anthropic: "claude-haiku-4-5", openai: OPENAI_DEFAULT_MODEL },
+  prices: { anthropic: [1, 5], openai: [1, 5] },
 };
+
+/**
+ * True when OpenAI says the requested MODEL is gone or unknown (404, or a 400 that names the model) — a different
+ * failure from a bad request: no retry of the same call can succeed, but another model can.
+ */
+export function openaiModelGone(status: number, message: string): boolean {
+  if (status === 404) return true;
+  if (status !== 400) return false;
+  return /model/i.test(message) && /(deprecat|does not exist|not found|shut ?down|no longer|model_not_found|retired)/i.test(message);
+}
 
 const MODEL_RE = /^[A-Za-z0-9._:-]{1,80}$/;
 
@@ -125,8 +143,10 @@ export class ProviderError extends Error {
   tokensIn: number | null;
   tokensOut: number | null;
   effortRejected: boolean;
+  modelGone: boolean;
   constructor(kind: ErrorKind, message: string, meta: Partial<{
     status: number | null; model: string | null; tokensIn: number | null; tokensOut: number | null; effortRejected: boolean;
+    modelGone: boolean;
   }> = {}) {
     super(message);
     this.kind = kind;
@@ -135,6 +155,7 @@ export class ProviderError extends Error {
     this.tokensIn = meta.tokensIn ?? null;
     this.tokensOut = meta.tokensOut ?? null;
     this.effortRejected = meta.effortRejected ?? false;
+    this.modelGone = meta.modelGone ?? false;
   }
 }
 
@@ -260,7 +281,8 @@ export async function callAnthropic<T>(
 }
 
 export const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
-export type OpenAIEffort = "minimal" | "low";
+/** 'omit' = send no reasoning_effort at all (a model that rejects the parameter). gpt-6.1-terra has no 'minimal'. */
+export type OpenAIEffort = "minimal" | "low" | "omit";
 
 export async function callOpenAI<T>(
   fetchFn: typeof fetch, apiKey: string, model: string, req: LabelRequest<T>, timeoutMs: number, effort: OpenAIEffort,
@@ -281,8 +303,8 @@ export async function callOpenAI<T>(
             { role: "user", content: openaiContent(req.parts) },
           ],
           response_format: { type: "json_schema", json_schema: { name: req.schemaName, strict: true, schema: req.schema } },
-          // The gpt-5 family rejects `temperature`; reasoning is kept minimal (a label, not an essay).
-          reasoning_effort: effort,
+          // Reasoning models reject `temperature`; reasoning is kept low (a label, not an essay).
+          ...(effort === "omit" ? {} : { reasoning_effort: effort }),
           max_completion_tokens: req.openaiMaxTokens ?? 1200,
         }),
         signal: ctl.signal,
@@ -305,6 +327,7 @@ export async function callOpenAI<T>(
       const msg = typeof data?.error?.message === "string" ? data.error.message : raw.slice(0, 200);
       throw new ProviderError(kind, `HTTP ${status}: ${redactSecrets(msg)}`, {
         status, model, effortRejected: status === 400 && /reasoning_effort/i.test(raw),
+        modelGone: openaiModelGone(status, msg),
       });
     }
     const meta = {
@@ -350,13 +373,16 @@ export interface LabelDeps {
 export interface Breaker {
   state: Record<Provider, { disabled: boolean; transient: number }>;
   openaiEffort: OpenAIEffort;
+  /** Set for the rest of the run when the configured OpenAI model turned out to be gone. */
+  openaiModel: string | null;
   authFailed: Set<Provider>;
 }
 
 export function newBreaker(): Breaker {
   return {
     state: { anthropic: { disabled: false, transient: 0 }, openai: { disabled: false, transient: 0 } },
-    openaiEffort: "minimal",
+    openaiEffort: "low",
+    openaiModel: null,
     authFailed: new Set(),
   };
 }
@@ -389,7 +415,7 @@ export async function labelWithFallback<T>(
     const remaining = deadlineMs - deps.now();
     if (remaining < MIN_CALL_MS) return null;
     const timeout = Math.min(CALL_TIMEOUT_MS, remaining);
-    const model = cfg.models[p];
+    const model = p === "openai" ? (breaker.openaiModel ?? cfg.models[p]) : cfg.models[p];
     const t0 = deps.now();
     try {
       const s = p === "anthropic"
@@ -417,17 +443,24 @@ export async function labelWithFallback<T>(
     if (p === "openai" && !deps.openaiKey) continue;
     const st = breaker.state[p];
     try {
-      let s: ProviderSuccess<T> | null;
-      try {
-        s = await attempt(p);
-      } catch (e) {
-        const pe = e as ProviderError;
-        // If the API ever rejects 'minimal' effort, retry once at 'low' and keep 'low' for the rest of the run.
-        if (p === "openai" && pe.effortRejected && breaker.openaiEffort === "minimal") {
-          breaker.openaiEffort = "low";
+      let s: ProviderSuccess<T> | null = null;
+      // OpenAI fix-ups, each at most once per run and kept for the rest of it: a configured model that OpenAI has
+      // removed -> OPENAI_DEFAULT_MODEL; a rejected reasoning_effort -> one step down (minimal -> low -> omitted).
+      for (let fix = 0; ; fix++) {
+        try {
           s = await attempt(p);
-        } else {
-          throw pe;
+          break;
+        } catch (e) {
+          const pe = e as ProviderError;
+          if (p !== "openai" || fix >= 3) throw pe;
+          const current = breaker.openaiModel ?? cfg.models.openai;
+          if (pe.modelGone && current !== OPENAI_DEFAULT_MODEL) {
+            breaker.openaiModel = OPENAI_DEFAULT_MODEL;
+          } else if (pe.effortRejected && breaker.openaiEffort !== "omit") {
+            breaker.openaiEffort = breaker.openaiEffort === "minimal" ? "low" : "omit";
+          } else {
+            throw pe;
+          }
         }
       }
       if (s === null) {
